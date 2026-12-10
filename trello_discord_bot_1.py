@@ -267,13 +267,13 @@ def build_desc(note: str, interaction: discord.Interaction = None, assignees: li
 def notify_channel_ids() -> set:
     return {cid for _gid, cid, _names in notify_targets()}
 
-def _group_left(snapshot: list, id_to_name: dict, done_ids: set, finished: set, desc: str):
-    """ชื่อลิสต์ของทีมที่ยังไม่เสร็จในงานข้ามทีมเดียวกัน (None = ไม่ใช่งานข้ามทีม)"""
+def _group_remaining(snapshot: list, id_to_name: dict, done_ids: set, finished: set, desc: str):
+    """การ์ดของทีมที่ยังไม่เสร็จในงานข้ามทีมเดียวกัน เป็น [(การ์ด, ชื่อลิสต์)] (None = ไม่ใช่งานข้ามทีม)"""
     gm = GROUP_RE.search(desc or "")
     if not gm:
         return None
     marker = f"กลุ่มงาน: {gm.group(1)}"
-    return [id_to_name.get(c["idList"], "?") for c in snapshot
+    return [(c, id_to_name.get(c["idList"], "?")) for c in snapshot
             if c["id"] not in finished and c["idList"] not in done_ids and marker in (c.get("desc") or "")]
 
 async def notify_requesters(items: list, completer):
@@ -298,12 +298,16 @@ async def notify_requesters(items: list, completer):
 async def announce_done(items: list, user, skip_channel_id: int = None):
     """ประกาศลงห้องกลางของแต่ละเซิร์ฟเวอร์ (เฉพาะงานที่เซิร์ฟเวอร์นั้นเห็นทีม) — หลายงานรวมเป็นข้อความเดียว"""
     try:
+        mentioned = {user.id}
         for _gid, cid, names in notify_targets():
             if cid == skip_channel_id:
                 continue
             visible = [it for it in items if it["owner"] is None or it["owner"] in names]
             if not visible:
                 continue
+            # แท็กคนของทีมที่ยังไม่เสร็จ (เฉพาะคนที่ห้องนี้เห็น และแท็กคนละครั้งต่อรอบ ไม่แท็กคนที่เพิ่งกดเสร็จ)
+            ping = {u for it in visible for u in it.get("ping_ids", ())
+                    if DISCORD_ID_TO_MEMBER.get(u) in names} - mentioned
             def line(it):
                 who = f"{AVATARS.get(it['owner'], '')} {it['owner']}" if it["owner"] else None
                 note = ""
@@ -317,7 +321,9 @@ async def announce_done(items: list, user, skip_channel_id: int = None):
             embed.set_footer(text=f"ทำเสร็จโดย {user.display_name}")
             try:
                 channel = client.get_channel(cid) or await client.fetch_channel(cid)
-                await channel.send(embed=embed)
+                await channel.send(content=" ".join(f"<@{u}>" for u in sorted(ping)) or None, embed=embed,
+                                   allowed_mentions=discord.AllowedMentions(users=[discord.Object(u) for u in ping]))
+                mentioned |= ping
             except Exception as e:
                 print(f"announce_done send error (channel {cid}): {e}")
     except Exception as e:
@@ -348,8 +354,11 @@ async def complete_cards(card_ids: list, done_list_id: str, user, skip_channel_i
         items = [{
             "id": c["id"], "name": c["name"], "desc": c.get("desc") or "",
             "owner": _member_of_list(id_to_name.get(c["idList"], "")),
-            "left": _group_left(snapshot, id_to_name, done_ids, finished, c.get("desc")),
         } for c in moved]
+        for it, c in zip(items, moved):
+            remaining = _group_remaining(snapshot, id_to_name, done_ids, finished, c.get("desc"))
+            it["left"] = None if remaining is None else [ln for _c, ln in remaining]
+            it["ping_ids"] = set().union(*(card_owner_ids(rc, ln) for rc, ln in remaining)) if remaining else set()
         await notify_requesters(items, user)
         await announce_done(items, user, skip_channel_id)
     return moved, failed
