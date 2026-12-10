@@ -1201,6 +1201,49 @@ def _done_summary(names: list, failed: list) -> str:
         text += f"\n❌ ย้ายไม่สำเร็จ {len(failed)} งาน: " + ", ".join(c["name"] for c in failed[:5])
     return text or "ℹ️ งานที่เลือกเสร็จไปแล้ว"
 
+def _confirm_text(names: list) -> str:
+    shown = "\n".join(f"• {n[:90]}" for n in names[:15])
+    more = f"\n…และอีก {len(names) - 15} งาน" if len(names) > 15 else ""
+    return (f"⚠️ **ยืนยันว่าทำเสร็จแล้ว {len(names)} งาน?**\n{shown}{more}\n"
+            "งานจะย้ายไป \"เสร็จแล้ว\" และแจ้งห้องกลาง/คนสั่งงานทันที")
+
+class ConfirmDoneView(discord.ui.View):
+    """ขั้นยืนยันก่อนย้ายงานไป 'เสร็จแล้ว' สำหรับเมนูบนข้อความสาธารณะ/DM (ข้อความยืนยันเห็นเฉพาะคนกด)"""
+    def __init__(self, card_ids: list, source: discord.Message, owner_id: int):
+        super().__init__(timeout=300)
+        self.card_ids, self.source, self.owner_id = card_ids, source, owner_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id == self.owner_id
+
+    @discord.ui.button(label="✅ ยืนยัน เสร็จแล้ว", style=discord.ButtonStyle.success)
+    async def btn_confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        self.stop()
+        try:
+            lists = await get_lists()
+            done_list = next((v for k, v in lists.items() if "เสร็จ" in k), None)
+            moved, failed = await complete_cards(self.card_ids, done_list, interaction.user,
+                                                 skip_channel_id=self.source.channel.id)
+            summary = _done_summary([c["name"] for c in moved], failed)
+            await interaction.edit_original_response(content=summary, view=None)
+            gone = set(self.card_ids) - {c["id"] for c in failed}
+            try:  # เอางานที่เสร็จออกจากเมนูบนข้อความต้นทาง (อ่านสถานะล่าสุดก่อน เผื่อมีคนกดไปแล้ว)
+                msg = await self.source.channel.fetch_message(self.source.id)
+                remaining = [{"id": v, "name": l} for l, v in _quickdone_pairs(msg) if v not in gone]
+                await msg.edit(view=QuickDoneView(remaining, persistent=True) if remaining else None)
+            except Exception as e:
+                print(f"confirm refresh error: {e}")
+            if interaction.guild_id and moved:  # ห้องนี้ไม่ได้รับประกาศจาก announce_done จึงแจ้งตรงนี้
+                await self.source.channel.send(f"**{interaction.user.display_name}** {summary}")
+        except Exception as e:
+            await interaction.edit_original_response(content=f"❌ เกิดข้อผิดพลาด: {e}", view=None)
+
+    @discord.ui.button(label="❌ ยกเลิก", style=discord.ButtonStyle.secondary)
+    async def btn_cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await interaction.response.edit_message(content="ยกเลิกแล้ว ยังไม่มีงานไหนถูกย้าย", view=None)
+
 class QuickDoneSelect(discord.ui.Select):
     """เมนูกดงานเสร็จบนข้อความสาธารณะ (/overdue) — เลือกได้หลายงานพร้อมกัน"""
     def __init__(self, cards: list):
@@ -1210,21 +1253,17 @@ class QuickDoneSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         card_ids = list(interaction.data.get("values") or [])
-        await interaction.response.defer()
-        try:
-            lists = await get_lists()
-            done_list = next((v for k, v in lists.items() if "เสร็จ" in k), None)
-            moved, failed = await complete_cards(card_ids, done_list, interaction.user,
-                                                 skip_channel_id=interaction.channel_id)
-            gone = set(card_ids) - {c["id"] for c in failed}
-            remaining = [{"id": v, "name": l} for l, v in _quickdone_pairs(interaction.message) if v not in gone]
-            await interaction.edit_original_response(
-                view=QuickDoneView(remaining, persistent=True) if remaining else None
-            )
-            # ห้องกลางประกาศจาก announce_done แล้ว (ยกเว้นห้องนี้เอง) — ห้องนี้ตอบสั้นๆ ตรงนี้แทน
-            await interaction.followup.send(_done_summary([c["name"] for c in moved], failed))
+        pairs = _quickdone_pairs(interaction.message)
+        label_of = {v: l for l, v in pairs}
+        await interaction.response.send_message(
+            _confirm_text([label_of.get(i, i) for i in card_ids]),
+            view=ConfirmDoneView(card_ids, interaction.message, interaction.user.id), ephemeral=True
+        )
+        try:  # รีเซ็ตเมนูให้กลับเป็นไม่ได้เลือก (ยังไม่ได้ย้ายอะไรจนกว่าจะกดยืนยัน)
+            await interaction.message.edit(view=QuickDoneView(
+                [{"id": v, "name": l} for l, v in pairs], persistent=True))
         except Exception as e:
-            await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
+            print(f"quickdone reset error: {e}")
 
 class QuickDoneView(discord.ui.View):
     def __init__(self, cards: list, persistent: bool = False):
@@ -1251,6 +1290,7 @@ class MyWorkView(discord.ui.View):
         self.title = title or f"{AVATARS.get(member, '')} งานของ {member} ที่ยังค้างอยู่"
         self.empty_text = empty_text or "ไม่มีงานค้างเลย ดีเยี่ยม 🎉"
         self.show_age = show_age
+        self.pending = None  # งานที่เลือกไว้ รอยืนยัน
         self._rebuild()
 
     @property
@@ -1265,6 +1305,13 @@ class MyWorkView(discord.ui.View):
         self.clear_items()
         self.page = min(self.page, self.pages - 1)
         if not self.cards:
+            return
+        if self.pending:
+            ok = discord.ui.Button(label=f"✅ ยืนยัน เสร็จแล้ว {len(self.pending)} งาน", style=discord.ButtonStyle.success)
+            back = discord.ui.Button(label="❌ ยกเลิก", style=discord.ButtonStyle.secondary)
+            ok.callback, back.callback = self._confirm, self._cancel
+            self.add_item(ok)
+            self.add_item(back)
             return
         self.add_item(MyWorkDoneSelect(self, self._page_cards()))
         if self.pages > 1:
@@ -1311,7 +1358,22 @@ class MyWorkView(discord.ui.View):
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
     async def on_done(self, interaction: discord.Interaction, card_ids: list):
+        """เลือกงานแล้ว → ขอให้ยืนยันก่อน (ยังไม่ย้ายอะไร)"""
+        wanted = set(card_ids)
+        self.pending = [c for c in self.cards if c["id"] in wanted]
+        self._rebuild()
+        await interaction.response.edit_message(
+            content=_confirm_text([c["name"] for c in self.pending]), embed=self.build_embed(), view=self)
+
+    async def _cancel(self, interaction: discord.Interaction):
+        self.pending = None
+        self._rebuild()
+        await interaction.response.edit_message(content=None, embed=self.build_embed(), view=self)
+
+    async def _confirm(self, interaction: discord.Interaction):
         await interaction.response.defer()
+        card_ids = [c["id"] for c in (self.pending or [])]
+        self.pending = None
         try:
             lists = await get_lists()
             done_list = next((v for k, v in lists.items() if "เสร็จ" in k), None)
@@ -1324,6 +1386,7 @@ class MyWorkView(discord.ui.View):
                 embed=self.build_embed(), view=self.view_or_none()
             )
         except Exception as e:
+            self._rebuild()
             await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
 
 MEMBER_CHOICES = [app_commands.Choice(name=n, value=n) for n in PEOPLE]
