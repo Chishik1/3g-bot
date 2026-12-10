@@ -2270,90 +2270,97 @@ def _wrap_text(text, font, max_width, max_lines=2):
     lines[max_lines - 1] = last + "…"
     return lines
 
-def render_month_png(year: int, month: int, items: list, member_filter: str = None, names: list = None) -> bytes:
-    weeks = pycal.Calendar(firstweekday=6).monthdayscalendar(year, month)
-    W, MARGIN, HEADER, DOW_H, CELL_H = 1800, 36, 130, 52, 235
-    col_w = (W - 2 * MARGIN) // 7
-    H = MARGIN + HEADER + DOW_H + CELL_H * len(weeks) + MARGIN
-    img = Image.new("RGB", (W, H), (250, 250, 252))
-    d = ImageDraw.Draw(img)
-    f_title, f_sub = _load_font(_FONT_BOLD, 58), _load_font(_FONT_REGULAR, 26)
-    f_dow, f_day = _load_font(_FONT_BOLD, 26), _load_font(_FONT_BOLD, 28)
-    f_item, f_small = _load_font(_FONT_REGULAR, 21), _load_font(_FONT_REGULAR, 19)
+# ภาพปฏิทินเป็น "ภาพรวม" ที่อ่านง่าย: เลขวันใหญ่ แถบจำนวนงาน จุดสีของแต่ละคน และเฉดสีบอกวันที่งานเยอะ
+# รายละเอียดชื่องานอยู่ในข้อความใต้ภาพ (build_agenda_embed) เพราะตัวอักษรในภาพเล็กเกินอ่านบนมือถือ
+CAL_W, CAL_M = 1000, 20
+_BADGE, _BADGE_LATE = (84, 70, 210), (214, 57, 57)
 
-    today = datetime.now(TZ).date()
-    d.text((MARGIN, MARGIN), f"{THAI_MONTHS[month - 1]} {year + 543}", font=f_title, fill=(30, 30, 40))
-    sub = f"เฉพาะงานของ {member_filter}" if member_filter else "ทุกคน"
-    d.text((MARGIN, MARGIN + 78), f"ปฏิทินงาน • {sub} • เฉพาะงานที่ยังไม่เสร็จ • ดูรายละเอียดเต็มจากเมนูด้านล่างรูป",
-           font=f_sub, fill=(110, 110, 125))
-
-    lx = W - MARGIN
-    for name in reversed([n for n in MEMBER_COLORS if names is None or n in names]):
-        w = int(f_small.getlength(name)) + 38
-        lx -= w
-        d.ellipse((lx, MARGIN + 18, lx + 16, MARGIN + 34), fill=MEMBER_COLORS[name])
-        d.text((lx + 22, MARGIN + 12), name, font=f_small, fill=(70, 70, 85))
-
-    top = MARGIN + HEADER
-    for i, label in enumerate(THAI_DOW_SHORT_SUN_FIRST):
-        x = MARGIN + i * col_w
-        d.rectangle((x, top, x + col_w, top + DOW_H), fill=(236, 237, 243))
-        tw = d.textlength(label, font=f_dow)
-        d.text((x + (col_w - tw) / 2, top + 9), label, font=f_dow, fill=(70, 70, 85))
-
-    by_day = {}
+def _members_by_count(items: list) -> list:
+    cnt = {}
     for it in items:
-        if it["due"].year == year and it["due"].month == month:
-            by_day.setdefault(it["due"].day, []).append(it)
+        cnt[it["member"]] = cnt.get(it["member"], 0) + 1
+    return [m for m, _ in sorted(cnt.items(), key=lambda kv: -kv[1])]
 
-    line_h, pad, gap, text_w = 25, 5, 4, col_w - 34
-    grid_top = top + DOW_H
-    for r, week in enumerate(weeks):
-        for c, day in enumerate(week):
-            x, y = MARGIN + c * col_w, grid_top + r * CELL_H
-            d.rectangle((x, y, x + col_w, y + CELL_H), fill=(255, 255, 255), outline=(222, 224, 232))
-            if day == 0:
-                d.rectangle((x + 1, y + 1, x + col_w - 1, y + CELL_H - 1), fill=(246, 247, 250))
-                continue
-            is_today = (year, month, day) == (today.year, today.month, today.day)
-            if is_today:
-                d.rectangle((x + 1, y + 1, x + col_w - 1, y + CELL_H - 1), fill=(240, 246, 255))
-                d.ellipse((x + 7, y + 6, x + 47, y + 46), fill=(66, 133, 244))
-            num = str(day)
-            nw = d.textlength(num, font=f_day)
-            d.text((x + 27 - nw / 2 if is_today else x + 14, y + 10), num, font=f_day,
-                   fill=(255, 255, 255) if is_today else (50, 50, 65))
+def _cal_header(d, title: str, member_filter, items: list, fonts) -> int:
+    f_title, f_sub, f_leg = fonts
+    d.text((CAL_M, CAL_M), title, font=f_title, fill=(30, 30, 40))
+    sub = f"เฉพาะงานของ {member_filter}" if member_filter else "ทุกคน"
+    d.text((CAL_M, CAL_M + 62), f"{sub} • เฉพาะงานที่ยังไม่เสร็จ", font=f_sub, fill=(110, 110, 125))
+    y, x = CAL_M + 100, CAL_M
+    for m in _members_by_count(items):
+        name = m or "ยังไม่ระบุ"
+        w = int(f_leg.getlength(name)) + 40
+        if x + w > CAL_W - CAL_M:
+            x, y = CAL_M, y + 32
+        d.ellipse((x, y + 6, x + 18, y + 24), fill=MEMBER_COLORS.get(m, UNASSIGNED_COLOR))
+        d.text((x + 26, y), name, font=f_leg, fill=(70, 70, 85))
+        x += w
+    return y + 44
 
-            boxes = []
-            for it in by_day.get(day, []):
-                label = it["title"] if it["due"].strftime("%H:%M") == "23:59" else f"{it['due'].strftime('%H:%M')} {it['title']}"
-                lines = _wrap_text(label, f_item, text_w, 2)
-                boxes.append((it, lines, pad * 2 + line_h * len(lines)))
-            avail = CELL_H - 54 - 6
-            fit, used = 0, 0
-            for _, _, h in boxes:
-                if used + h > avail:
-                    break
-                used += h + gap
-                fit += 1
-            if fit < len(boxes):  # เหลือที่ไม่พอ ต้องเว้นที่บรรทัด "+N งาน"
-                while fit > 0 and sum(b[2] + gap for b in boxes[:fit]) + 24 > avail:
-                    fit -= 1
-            iy = y + 54
-            for it, lines, h in boxes[:fit]:
-                color = MEMBER_COLORS.get(it["member"], UNASSIGNED_COLOR)
-                d.rounded_rectangle((x + 6, iy, x + col_w - 6, iy + h), radius=6,
-                                    fill=tuple(int(v * 0.18 + 255 * 0.82) for v in color))
-                d.rectangle((x + 6, iy, x + 11, iy + h), fill=color)
-                for k, ln in enumerate(lines):
-                    d.text((x + 18, iy + pad + k * line_h), ln, font=f_item, fill=(40, 40, 55))
-                iy += h + gap
-            if fit < len(boxes):
-                d.text((x + 14, iy + 1), f"+{len(boxes) - fit} งาน (ดูจากเมนู)", font=f_small, fill=(90, 90, 110))
+def _day_tint(count: int, late: bool):
+    if late:
+        return (255, 242, 242)
+    return (255, 255, 255) if count == 0 else (244, 242, 253) if count <= 2 else (228, 224, 249) if count <= 4 else (206, 200, 243)
 
+def _draw_dots(d, x: int, y: int, members: list):
+    for k, m in enumerate(members[:6]):
+        cx = x + k * 25
+        d.ellipse((cx, y, cx + 19, y + 19), fill=MEMBER_COLORS.get(m, UNASSIGNED_COLOR))
+    if len(members) > 6:
+        d.text((x + 6 * 25 + 2, y - 2), f"+{len(members) - 6}", font=_load_font(_FONT_BOLD, 20), fill=(90, 90, 110))
+
+def _draw_badge(d, right: int, y: int, n: int, font, late: bool):
+    label = str(n)
+    w = max(int(font.getlength(label)) + 22, 38)
+    d.rounded_rectangle((right - w, y, right, y + 36), radius=12, fill=_BADGE_LATE if late else _BADGE)
+    d.text((right - w / 2 - font.getlength(label) / 2, y + 2), label, font=font, fill=(255, 255, 255))
+
+def _png(img) -> bytes:
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
+
+def render_month_png(year: int, month: int, items: list, member_filter: str = None, names: list = None) -> bytes:
+    weeks = pycal.Calendar(firstweekday=6).monthdayscalendar(year, month)
+    month_items = [it for it in items if it["due"].year == year and it["due"].month == month]
+    by_day = {}
+    for it in month_items:
+        by_day.setdefault(it["due"].day, []).append(it)
+    f_title, f_sub, f_leg = _load_font(_FONT_BOLD, 46), _load_font(_FONT_REGULAR, 22), _load_font(_FONT_REGULAR, 21)
+    f_dow, f_day, f_badge = _load_font(_FONT_BOLD, 24), _load_font(_FONT_BOLD, 34), _load_font(_FONT_BOLD, 28)
+    col_w, CELL_H, DOW_H = (CAL_W - 2 * CAL_M) // 7, 112, 44
+    probe = Image.new("RGB", (CAL_W, 10))
+    top = _cal_header(ImageDraw.Draw(probe), "", member_filter, month_items, (f_title, f_sub, f_leg))
+    H = top + DOW_H + CELL_H * len(weeks) + CAL_M
+    img = Image.new("RGB", (CAL_W, H), (250, 250, 252))
+    d = ImageDraw.Draw(img)
+    _cal_header(d, f"{THAI_MONTHS[month - 1]} {year + 543}", member_filter, month_items, (f_title, f_sub, f_leg))
+    now = datetime.now(TZ)
+    today = now.date()
+    for c, label in enumerate(THAI_DOW_SHORT_SUN_FIRST):
+        x = CAL_M + c * col_w
+        d.rectangle((x, top, x + col_w, top + DOW_H), fill=(236, 237, 243))
+        d.text((x + (col_w - d.textlength(label, font=f_dow)) / 2, top + 6), label, font=f_dow, fill=(70, 70, 85))
+    for r, week in enumerate(weeks):
+        for c, day in enumerate(week):
+            x, y = CAL_M + c * col_w, top + DOW_H + r * CELL_H
+            if day == 0:
+                d.rectangle((x, y, x + col_w, y + CELL_H), fill=(246, 247, 250), outline=(226, 228, 236))
+                continue
+            its = by_day.get(day, [])
+            date = datetime(year, month, day).date()
+            late = bool(its) and any(it["due"] < now for it in its)
+            d.rectangle((x, y, x + col_w, y + CELL_H), fill=_day_tint(len(its), late), outline=(226, 228, 236))
+            num = str(day)
+            if date == today:
+                d.ellipse((x + 8, y + 7, x + 56, y + 55), fill=(66, 133, 244))
+                d.text((x + 32 - d.textlength(num, font=f_day) / 2, y + 9), num, font=f_day, fill=(255, 255, 255))
+            else:
+                d.text((x + 14, y + 9), num, font=f_day, fill=(200, 55, 55) if late else (45, 45, 60))
+            if its:
+                _draw_badge(d, x + col_w - 8, y + 10, len(its), f_badge, late)
+                _draw_dots(d, x + 14, y + CELL_H - 32, _members_by_count(its))
+    return _png(img)
 
 async def build_calendar_message(year: int, month: int, member_filter: str = None, names: list = None):
     items = await get_calendar_items(member_filter, names)
@@ -2373,86 +2380,45 @@ def _week_start_of(day):
     return day - timedelta(days=day.weekday())  # จันทร์
 
 def render_week_png(week_start, items: list, member_filter: str = None, names: list = None) -> bytes:
-    days = [week_start + timedelta(days=i) for i in range(7)]
+    days = [week_start + timedelta(days=k) for k in range(7)]
     by_day = {dd: [] for dd in days}
     for it in items:
         if it["due"].date() in by_day:
             by_day[it["due"].date()].append(it)
-
-    W, MARGIN, HEADER, COL_HEAD = 1800, 36, 130, 128
-    BLOCK_H, GAP, MAX_PER_DAY, TITLE_LINES = 150, 8, 8, 4
-    col_w = (W - 2 * MARGIN) // 7
-    n = max([min(len(v), MAX_PER_DAY) for v in by_day.values()] + [0])
-    has_over = any(len(v) > MAX_PER_DAY for v in by_day.values())
-    body_h = max(n * (BLOCK_H + GAP) + (34 if has_over else 8), 340)
-    H = MARGIN + HEADER + COL_HEAD + body_h + MARGIN
-
-    img = Image.new("RGB", (W, H), (250, 250, 252))
-    d = ImageDraw.Draw(img)
-    f_title, f_sub = _load_font(_FONT_BOLD, 58), _load_font(_FONT_REGULAR, 26)
-    f_dow, f_num = _load_font(_FONT_BOLD, 26), _load_font(_FONT_BOLD, 54)
-    f_item, f_time = _load_font(_FONT_REGULAR, 22), _load_font(_FONT_BOLD, 20)
-    f_small = _load_font(_FONT_REGULAR, 19)
-
+    week_items = [it for v in by_day.values() for it in v]
     d0, d6 = days[0], days[6]
-    if d0.month == d6.month:
-        rng = f"{d0.day} – {d6.day} {THAI_MONTHS[d0.month - 1]} {d6.year + 543}"
-    else:
-        rng = f"{d0.day} {THAI_MONTH_SHORT[d0.month - 1]} – {d6.day} {THAI_MONTH_SHORT[d6.month - 1]} {d6.year + 543}"
-    d.text((MARGIN, MARGIN), rng, font=f_title, fill=(30, 30, 40))
-    sub = f"เฉพาะงานของ {member_filter}" if member_filter else "ทุกคน"
-    d.text((MARGIN, MARGIN + 78), f"ปฏิทินงานรายสัปดาห์ • {sub} • เฉพาะงานที่ยังไม่เสร็จ • ดูรายละเอียดเต็มจากเมนูด้านล่างรูป",
-           font=f_sub, fill=(110, 110, 125))
-    lx = W - MARGIN
-    for name in reversed([n for n in MEMBER_COLORS if names is None or n in names]):
-        w = int(f_small.getlength(name)) + 38
-        lx -= w
-        d.ellipse((lx, MARGIN + 18, lx + 16, MARGIN + 34), fill=MEMBER_COLORS[name])
-        d.text((lx + 22, MARGIN + 12), name, font=f_small, fill=(70, 70, 85))
-
-    top = MARGIN + HEADER
-    today = datetime.now(TZ).date()
-    text_w = col_w - 34
-    total_items = 0
-    for i, day in enumerate(days):
-        x = MARGIN + i * col_w
-        is_today = day == today
-        d.rectangle((x, top, x + col_w, top + COL_HEAD + body_h),
-                    fill=(240, 246, 255) if is_today else (255, 255, 255), outline=(222, 224, 232))
-        d.rectangle((x, top, x + col_w, top + COL_HEAD), fill=(236, 237, 243), outline=(222, 224, 232))
+    rng = (f"{d0.day} – {d6.day} {THAI_MONTHS[d0.month - 1]} {d6.year + 543}" if d0.month == d6.month
+           else f"{d0.day} {THAI_MONTH_SHORT[d0.month - 1]} – {d6.day} {THAI_MONTH_SHORT[d6.month - 1]} {d6.year + 543}")
+    f_title, f_sub, f_leg = _load_font(_FONT_BOLD, 46), _load_font(_FONT_REGULAR, 22), _load_font(_FONT_REGULAR, 21)
+    f_dow, f_num, f_badge = _load_font(_FONT_BOLD, 26), _load_font(_FONT_BOLD, 58), _load_font(_FONT_BOLD, 28)
+    f_cnt = _load_font(_FONT_REGULAR, 22)
+    col_w, TILE_H = (CAL_W - 2 * CAL_M) // 7, 215
+    probe = Image.new("RGB", (CAL_W, 10))
+    top = _cal_header(ImageDraw.Draw(probe), "", member_filter, week_items, (f_title, f_sub, f_leg))
+    img = Image.new("RGB", (CAL_W, top + TILE_H + CAL_M), (250, 250, 252))
+    d = ImageDraw.Draw(img)
+    _cal_header(d, rng, member_filter, week_items, (f_title, f_sub, f_leg))
+    now = datetime.now(TZ)
+    today = now.date()
+    for k, day in enumerate(days):
+        x, its = CAL_M + k * col_w, by_day[day]
+        late = bool(its) and any(it["due"] < now for it in its)
+        d.rectangle((x, top, x + col_w, top + TILE_H), fill=_day_tint(len(its), late), outline=(226, 228, 236))
         label = THAI_DOW_SHORT_SUN_FIRST[(day.weekday() + 1) % 7]
-        lw = d.textlength(label, font=f_dow)
-        d.text((x + (col_w - lw) / 2, top + 10), label, font=f_dow, fill=(70, 70, 85))
-        num = str(day.day)
-        nw = d.textlength(num, font=f_num)
-        cx, cy = x + col_w / 2, top + 88
-        if is_today:
-            d.ellipse((cx - 36, cy - 34, cx + 36, cy + 38), fill=(66, 133, 244))
-        d.text((cx - nw / 2, cy - 32), num, font=f_num, fill=(255, 255, 255) if is_today else (40, 40, 55))
-
-        day_items = by_day[day]
-        total_items += len(day_items)
-        y = top + COL_HEAD + 8
-        for it in day_items[:MAX_PER_DAY]:
-            color = MEMBER_COLORS.get(it["member"], UNASSIGNED_COLOR)
-            fg = _text_color_for(color)
-            d.rounded_rectangle((x + 6, y, x + col_w - 6, y + BLOCK_H), radius=9, fill=color)
-            head = f"{format_due_time(it['due'])} • {it['member'] or 'ยังไม่ระบุ'}"
-            d.text((x + 16, y + 8), _fit_text(head, f_time, text_w), font=f_time, fill=fg)
-            for k, ln in enumerate(_wrap_text(it["title"], f_item, text_w, TITLE_LINES)):
-                d.text((x + 16, y + 38 + k * 26), ln, font=f_item, fill=fg)
-            y += BLOCK_H + GAP
-        if len(day_items) > MAX_PER_DAY:
-            d.text((x + 14, y + 2), f"+{len(day_items) - MAX_PER_DAY} งาน (ดูจากเมนู)", font=f_small, fill=(90, 90, 110))
-
-    if total_items == 0:
-        msg = "สัปดาห์นี้ไม่มีงานที่ครบกำหนด"
-        mw = d.textlength(msg, font=f_sub)
-        d.text(((W - mw) / 2, top + COL_HEAD + body_h / 2 - 14), msg, font=f_sub, fill=(120, 120, 135))
-
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
+        d.text((x + (col_w - d.textlength(label, font=f_dow)) / 2, top + 10), label, font=f_dow, fill=(90, 90, 105))
+        num, cx = str(day.day), x + col_w / 2
+        if day == today:
+            d.ellipse((cx - 40, top + 46, cx + 40, top + 126), fill=(66, 133, 244))
+        d.text((cx - d.textlength(num, font=f_num) / 2, top + 48), num, font=f_num,
+               fill=(255, 255, 255) if day == today else ((200, 55, 55) if late else (40, 40, 55)))
+        if its:
+            _draw_badge(d, x + col_w - 8, top + 8, len(its), f_badge, late)
+            ms = _members_by_count(its)
+            _draw_dots(d, x + (col_w - min(len(ms), 6) * 25 + 6) / 2, top + TILE_H - 44, ms)
+        else:
+            t = "ว่าง"
+            d.text((cx - d.textlength(t, font=f_cnt) / 2, top + TILE_H - 50), t, font=f_cnt, fill=(170, 170, 185))
+    return _png(img)
 
 async def build_week_message(week_start, member_filter: str = None, names: list = None):
     items = await get_calendar_items(member_filter, names)
@@ -2513,26 +2479,53 @@ def build_day_embed(year: int, month: int, day: int, day_items: list) -> discord
         embed.set_footer(text=f"และอีก {len(day_items) - shown} งาน — ดูทั้งหมดที่ปุ่ม 📋 รายการทั้งเดือน")
     return embed
 
-def build_agenda_chunks(items: list) -> list:
-    """รายการงานเป็นตัวอักษร แบ่งเป็นก้อนละไม่เกิน ~3500 ตัวอักษร"""
-    if not items:
-        return ["ไม่มีงานที่ครบกำหนดในช่วงนี้"]
-    chunks, cur, last_date = [], "", None
-    for it in items:
-        text = ""
-        if it["due"].date() != last_date:
-            last_date = it["due"].date()
-            dow = THAI_DOW_SHORT_SUN_FIRST[(it["due"].weekday() + 1) % 7]
-            text += f"\n**{dow} {it['due'].day} {THAI_MONTH_SHORT[it['due'].month - 1]}**\n"
-        line = _item_line(it)
-        text += "• " + (line if len(line) <= 140 else line[:137] + "…") + "\n"
-        if len(cur) + len(text) > 3500:
-            chunks.append(cur)
-            cur = ""
-        cur += text
-    if cur:
-        chunks.append(cur)
-    return chunks
+def _day_label(day, today) -> str:
+    dow = THAI_DOW_SHORT_SUN_FIRST[(day.weekday() + 1) % 7]
+    rel = "วันนี้" if day == today else "พรุ่งนี้" if day == today + timedelta(days=1) else ""
+    return f"{rel + ' • ' if rel else ''}{dow} {day.day} {THAI_MONTH_SHORT[day.month - 1]}"
+
+def build_agenda_embed(mode: str, year: int, month: int, week_start, items: list, member_filter: str = None) -> discord.Embed:
+    """รายการงานของช่วงที่ดู (เดือน/สัปดาห์) เป็นข้อความ: งานเลยกำหนดก่อน แล้วเรียงตามวัน"""
+    now = datetime.now(TZ)
+    today = now.date()
+    if mode == "week":
+        end = week_start + timedelta(days=6)
+        rng = [i for i in items if week_start <= i["due"].date() <= end]
+        title = f"🗓️ สัปดาห์ {week_start.day} {THAI_MONTH_SHORT[week_start.month - 1]} – {end.day} {THAI_MONTH_SHORT[end.month - 1]} ({len(rng)} งาน)"
+    else:
+        rng = [i for i in items if i["due"].year == year and i["due"].month == month]
+        title = f"📅 {THAI_MONTHS[month - 1]} {year + 543} ({len(rng)} งาน)"
+    if member_filter:
+        title += f" • {member_filter}"
+    embed = discord.Embed(title=title, color=C_INFO, timestamp=now)
+    if not rng:
+        embed.description = "ไม่มีงานที่ครบกำหนดในช่วงนี้ 🎉"
+        return embed
+    late = [i for i in rng if i["due"] < now]
+    today_n = sum(1 for i in rng if i["due"] >= now and i["due"].date() == today)
+    embed.description = " • ".join(x for x in (f"⚠️ เลยกำหนด **{len(late)}**" if late else "",
+                                                f"⏳ วันนี้ **{today_n}**" if today_n else "") if x) or None
+
+    def line(it, icon):
+        who = f"{AVATARS.get(it['member'], '⚪')} {it['member'] or 'ยังไม่ระบุ'}"
+        name = it["name"] if len(it["name"]) <= 90 else it["name"][:89] + "…"
+        return task_line(icon, name, format_due_time(it["due"]), who)
+
+    if late:
+        lines = [task_line("⚠️", it["name"] if len(it["name"]) <= 90 else it["name"][:89] + "…", rel_time(it["due"]),
+                           f"{AVATARS.get(it['member'], '⚪')} {it['member'] or 'ยังไม่ระบุ'}") for it in late[:10]]
+        if len(late) > 10:
+            lines.append(f"…และอีก {len(late) - 10} งาน")
+        add_lines_fields(embed, "⚠️ เลยกำหนดแล้ว", lines)
+    by_day = {}
+    for it in rng:
+        if it["due"] >= now:
+            by_day.setdefault(it["due"].date(), []).append(it)
+    for day in sorted(by_day):
+        add_lines_fields(embed, _day_label(day, today), [line(it, "⏳") for it in by_day[day]])
+    if embed.footer.text:  # add_lines_fields ตัดรายการเพราะยาวเกินขีดจำกัดของ Discord
+        embed.set_footer(text="แสดงไม่ครบ — เลือกวันจากเมนูด้านล่างเพื่อดูรายละเอียดทีละวัน")
+    return embed
 
 class DaySelect(discord.ui.Select):
     def __init__(self, day_counts: dict):
@@ -2544,6 +2537,14 @@ class DaySelect(discord.ui.Select):
                 value=day.isoformat()
             ))
         super().__init__(placeholder="เลือกวัน เพื่อดูรายละเอียดงาน...", options=options, row=1)
+
+class PersonSelect(discord.ui.Select):
+    """กรองตามคนในข้อความเดิม ไม่ต้องพิมพ์คำสั่งใหม่"""
+    def __init__(self, names: list, current):
+        options = [discord.SelectOption(label="👥 ทุกคน", value="__all__", default=current is None)]
+        options += [discord.SelectOption(label=f"{AVATARS.get(n, '')} {n}", value=n, default=(n == current))
+                    for n in names[:24]]
+        super().__init__(placeholder="กรองตามคน...", options=options, row=2)
 
 class CalendarView(discord.ui.View):
     def __init__(self, mode: str, year: int, month: int, week_start, member_filter: str, items: list, names: list = None):
@@ -2569,15 +2570,21 @@ class CalendarView(discord.ui.View):
             return await build_week_message(self.week_start, self.member_filter, self.names)
         return await build_calendar_message(self.year, self.month, self.member_filter, self.names)
 
+    async def render(self):
+        """สร้างภาพ + รายการข้อความ + ปุ่ม/เมนูของช่วงที่ดูอยู่ — คืน (ข้อความ, ไฟล์ภาพ, embed)"""
+        file, items = await self._build()
+        self._sync(items)
+        embed = build_agenda_embed(self.mode, self.year, self.month, self.week_start, items, self.member_filter)
+        return self._caption(), file, embed
+
     def _sync(self, items: list):
         week = self.mode == "week"
         self.btn_prev.label = "◀ สัปดาห์ก่อน" if week else "◀ เดือนก่อน"
         self.btn_today.label = "สัปดาห์นี้" if week else "เดือนนี้"
         self.btn_next.label = "สัปดาห์หน้า ▶" if week else "เดือนหน้า ▶"
         self.btn_mode.label = "📅 ดูรายเดือน" if week else "🗓️ ดูรายสัปดาห์"
-        self.btn_list.label = "📋 รายการสัปดาห์" if week else "📋 รายการทั้งเดือน"
         for child in list(self.children):
-            if isinstance(child, DaySelect):
+            if isinstance(child, (DaySelect, PersonSelect)):
                 self.remove_item(child)
         counts = {}
         for it in self._range_items(items):
@@ -2586,6 +2593,15 @@ class CalendarView(discord.ui.View):
             select = DaySelect(counts)
             select.callback = self._on_day
             self.add_item(select)
+        people = [n for n in PEOPLE if self.names is None or n in self.names]
+        person = PersonSelect(people, self.member_filter)
+        person.callback = self._on_person
+        self.add_item(person)
+
+    async def _on_person(self, interaction: discord.Interaction):
+        value = interaction.data["values"][0]
+        self.member_filter = None if value == "__all__" else value
+        await self._refresh(interaction)
 
     async def _on_day(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
@@ -2602,9 +2618,8 @@ class CalendarView(discord.ui.View):
     async def _refresh(self, interaction: discord.Interaction):
         await interaction.response.defer()
         try:
-            file, items = await self._build()
-            self._sync(items)
-            await interaction.edit_original_response(content=self._caption(), attachments=[file], view=self)
+            content, file, embed = await self.render()
+            await interaction.edit_original_response(content=content, attachments=[file], embed=embed, view=self)
         except Exception as e:
             await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
 
@@ -2647,22 +2662,6 @@ class CalendarView(discord.ui.View):
                 self.week_start = _week_start_of(datetime(self.year, self.month, 1).date())
         await self._refresh(interaction)
 
-    @discord.ui.button(label="📋 รายการทั้งเดือน", style=discord.ButtonStyle.secondary, row=0)
-    async def btn_list(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True)
-        try:
-            items = self._range_items(await get_calendar_items(self.member_filter, self.names))
-            chunks = build_agenda_chunks(items)
-            for n, chunk in enumerate(chunks[:5]):
-                embed = discord.Embed(description=chunk, color=C_INFO)
-                if n == 0:
-                    embed.title = self._caption().replace("**", "")
-                if n == 4 and len(chunks) > 5:
-                    embed.set_footer(text="แสดงบางส่วน — เลือกดูรายวันจากเมนูเพื่อดูครบ")
-                await interaction.followup.send(embed=embed, ephemeral=True)
-        except Exception as e:
-            await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
-
 VIEW_CHOICES = [
     app_commands.Choice(name="รายเดือน", value="month"),
     app_commands.Choice(name="รายสัปดาห์", value="week"),
@@ -2674,18 +2673,17 @@ VIEW_CHOICES = [
 async def calendar_command(interaction: discord.Interaction,
                            ชื่อ: app_commands.Choice[str] = None,
                            มุมมอง: app_commands.Choice[str] = None):
-    await interaction.response.defer()
+    await interaction.response.defer(ephemeral=True)  # ส่วนตัว: เปลี่ยนเดือน/คนได้เอง ไม่ไปรบกวนคนอื่นในห้อง
     member_filter = ชื่อ.value if ชื่อ is not None else None
     mode = มุมมอง.value if มุมมอง is not None else "month"
     now = datetime.now(TZ)
     try:
         view = CalendarView(mode, now.year, now.month, _week_start_of(now.date()), member_filter, [],
                             scope_names(interaction.guild_id))
-        file, items = await view._build()
-        view._sync(items)
-        await interaction.followup.send(content=view._caption(), file=file, view=view)
+        content, file, embed = await view.render()
+        await interaction.followup.send(content=content, file=file, embed=embed, view=view, ephemeral=True)
     except Exception as e:
-        await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}")
+        await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
 
 def build_week_embed(items: list, week_start, overdue_count: int) -> discord.Embed:
     week_end = week_start + timedelta(days=6)
@@ -3079,9 +3077,8 @@ class HubView(discord.ui.View):
             now = datetime.now(TZ)
             view = CalendarView("month", now.year, now.month, _week_start_of(now.date()), None, [],
                                 scope_names(interaction.guild_id))
-            file, items = await view._build()
-            view._sync(items)
-            await interaction.edit_original_response(content=view._caption(), embed=None, attachments=[file], view=view)
+            content, file, embed = await view.render()
+            await interaction.edit_original_response(content=content, embed=embed, attachments=[file], view=view)
         except Exception as e:
             await self._fail(interaction, e)
 
@@ -3187,9 +3184,8 @@ class PanelView(discord.ui.View):
             now = datetime.now(TZ)
             view = CalendarView("month", now.year, now.month, _week_start_of(now.date()), None, [],
                                 scope_names(interaction.guild_id))
-            file, items = await view._build()
-            view._sync(items)
-            await interaction.followup.send(content=view._caption(), file=file, view=view, ephemeral=True)
+            content, file, embed = await view.render()
+            await interaction.followup.send(content=content, file=file, embed=embed, view=view, ephemeral=True)
         await self._ephemeral(interaction, work)
 
     @discord.ui.button(label="🔍 ค้นหา", style=discord.ButtonStyle.secondary, custom_id="nova:panel:search", row=1)
