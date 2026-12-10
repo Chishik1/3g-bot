@@ -1163,18 +1163,23 @@ async def changestatus_command(interaction: discord.Interaction):
     view = member_flow_view(scope_names(interaction.guild_id), lambda ns: MemberForStatusView(ns), intro)
     await interaction.response.send_message(intro, view=view, ephemeral=True)
 
-@tree.command(name="newcard", description="สร้างงานใหม่แบบ step-by-step")
-async def newcard_command(interaction: discord.Interaction):
+def newcard_start(interaction: discord.Interaction):
+    """(intro, view) ของขั้นแรกของ /newcard — None ถ้าสร้างเกินโควต้าต่อชั่วโมง (คนนอกทีม)"""
     if not is_team_member(interaction) and not check_rate_limit(interaction.user.id):
-        await interaction.response.send_message(
-            f"⏳ คุณสร้างงานครบ {CARD_RATE_LIMIT} งานในชั่วโมงนี้แล้ว กรุณารอสักครู่แล้วลองใหม่",
-            ephemeral=True
-        )
-        return
+        return None
     intro = "**📋 สร้างงานใหม่** — มอบหมายงานนี้ให้ใคร?"
     names = scope_names(interaction.guild_id)
-    view = member_flow_view(names, lambda ns: MemberSelectView(ns, all_names=names), intro, multi=True)
-    await interaction.response.send_message(intro, view=view, ephemeral=True)
+    return intro, member_flow_view(names, lambda ns: MemberSelectView(ns, all_names=names), intro, multi=True)
+
+RATE_LIMIT_TEXT = f"⏳ คุณสร้างงานครบ {CARD_RATE_LIMIT} งานในชั่วโมงนี้แล้ว กรุณารอสักครู่แล้วลองใหม่"
+
+@tree.command(name="newcard", description="สร้างงานใหม่แบบ step-by-step")
+async def newcard_command(interaction: discord.Interaction):
+    start = newcard_start(interaction)
+    if start is None:
+        await interaction.response.send_message(RATE_LIMIT_TEXT, ephemeral=True)
+        return
+    await interaction.response.send_message(start[0], view=start[1], ephemeral=True)
 
 # ── /mywork: ดูงานตัวเอง + ปุ่มกดเสร็จ ──────────────────────────
 QUICKDONE_ID = "nova:quickdone"
@@ -1439,11 +1444,14 @@ async def get_overdue_cards(guild_id) -> list:
         out.append({**card, "list_name": list_name})
     return sort_by_due(out)
 
+async def build_overdue_view(guild_id) -> MyWorkView:
+    cards = await get_overdue_cards(guild_id)
+    return MyWorkView("ทีม", [{"label": "", "title": "⚠️ งานที่เลยกำหนดส่งแล้ว", "cards": cards,
+                              "empty_text": "ไม่มีงานที่เลยกำหนดส่ง ดีเยี่ยม 🎉", "show_age": False}], show_owner=True)
+
 async def send_overdue_view(interaction: discord.Interaction, note: str = None):
     """ตอบกลับแบบเห็นคนเดียว: งานเลยกำหนดของทั้งทีม กดเสร็จหลายงานได้ (ต้องยืนยัน)"""
-    cards = await get_overdue_cards(interaction.guild_id)
-    view = MyWorkView("ทีม", [{"label": "", "title": "⚠️ งานที่เลยกำหนดส่งแล้ว", "cards": cards,
-                              "empty_text": "ไม่มีงานที่เลยกำหนดส่ง ดีเยี่ยม 🎉", "show_age": False}], show_owner=True)
+    view = await build_overdue_view(interaction.guild_id)
     kwargs = {"view": view} if view.children else {}
     await interaction.followup.send(content=note, embed=view.build_embed(), ephemeral=True, **kwargs)
 
@@ -1602,46 +1610,45 @@ async def overdue_command(interaction: discord.Interaction):
 # /search — ค้นหา card จากชื่อ/หมายเหตุ ข้ามทุก list
 # ══════════════════════════════════════════════════════════════════
 
+async def build_search_embed(keyword_raw: str, guild_id) -> discord.Embed:
+    lists = await get_lists()
+    list_id_to_name = {v: k for k, v in lists.items()}
+    cards = await get_all_cards()
+    keyword = keyword_raw.strip().lower()
+    names = scope_names(guild_id)
+    matches = [
+        c for c in cards
+        if (keyword in c.get("name", "").lower() or keyword in (c.get("desc") or "").lower())
+        and _member_of_list(list_id_to_name.get(c["idList"], "")) in (None, *names)
+    ]
+    matches = sort_by_due(matches)
+    embed = discord.Embed(title=f"🔍 ผลค้นหา: \"{keyword_raw}\""[:250], color=0x7F77DD, timestamp=datetime.now(TZ))
+    if not matches:
+        embed.description = "ไม่พบ card ที่ตรงกับคำค้นนี้"
+        return embed
+    lines = []
+    for c in matches[:25]:
+        list_name = list_id_to_name.get(c["idList"], "")
+        status = "✅" if "เสร็จ" in list_name else ("🔄" if "กำลังทำ" in list_name else "📋")
+        due = ""
+        if c.get("due"):
+            try:
+                dd = datetime.fromisoformat(c["due"].replace("Z", "+00:00")).astimezone(TZ)
+                due = f" *(ครบ {dd.strftime('%-d/%-m %H:%M')} น.)*"
+            except Exception:
+                pass
+        lines.append(f"{status} **{c['name']}** — {list_name}{due}")
+    embed.description = "\n".join(lines)[:4000]
+    if len(matches) > 25:
+        embed.set_footer(text=f"แสดง 25 จาก {len(matches)} ผลลัพธ์ เรียงตามความเร่งด่วน")
+    return embed
+
 @tree.command(name="search", description="ค้นหา card จากชื่อหรือหมายเหตุ")
 @app_commands.describe(คำค้น="คำที่จะค้นหาในชื่อ/หมายเหตุของ card")
 async def search_command(interaction: discord.Interaction, คำค้น: str):
     await interaction.response.defer()
     try:
-        lists = await get_lists()
-        list_id_to_name = {v: k for k, v in lists.items()}
-        cards = await get_all_cards()
-        keyword = คำค้น.strip().lower()
-        names = scope_names(interaction.guild_id)
-        matches = [
-            c for c in cards
-            if (keyword in c.get("name", "").lower() or keyword in (c.get("desc") or "").lower())
-            and _member_of_list(list_id_to_name.get(c["idList"], "")) in (None, *names)
-        ]
-        matches = sort_by_due(matches)
-
-        embed = discord.Embed(
-            title=f"🔍 ผลค้นหา: \"{คำค้น}\"",
-            color=0x7F77DD, timestamp=datetime.now(TZ)
-        )
-        if not matches:
-            embed.description = "ไม่พบ card ที่ตรงกับคำค้นนี้"
-        else:
-            lines = []
-            for c in matches[:25]:
-                list_name = list_id_to_name.get(c["idList"], "")
-                status = "✅" if "เสร็จ" in list_name else ("🔄" if "กำลังทำ" in list_name else "📋")
-                due = ""
-                if c.get("due"):
-                    try:
-                        dd = datetime.fromisoformat(c["due"].replace("Z", "+00:00")).astimezone(TZ)
-                        due = f" *(ครบ {dd.strftime('%-d/%-m %H:%M')} น.)*"
-                    except Exception:
-                        pass
-                lines.append(f"{status} **{c['name']}** — {list_name}{due}")
-            embed.description = "\n".join(lines)
-            if len(matches) > 25:
-                embed.set_footer(text=f"แสดง 25 จาก {len(matches)} ผลลัพธ์ เรียงตามความเร่งด่วน")
-        await interaction.followup.send(embed=embed)
+        await interaction.followup.send(embed=await build_search_embed(คำค้น, interaction.guild_id))
     except Exception as e:
         await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}")
 
@@ -2536,7 +2543,7 @@ def build_week_embed(items: list, week_start, overdue_count: int) -> discord.Emb
             value = value[:997] + "…"
         embed.add_field(name=f"{THAI_DOW_FULL[i]} {day.day}/{day.month}", value=value, inline=False)
     if overdue_count:
-        embed.set_footer(text=f"⚠️ มีงานเลยกำหนดค้างอยู่ {overdue_count} งาน ดูได้ที่ /overdue")
+        embed.set_footer(text=f"⚠️ มีงานเลยกำหนดค้างอยู่ {overdue_count} งาน ดูได้ที่ปุ่ม ⚠️ ใต้ /status")
     return embed
 
 async def post_weekly_digest(channel, names: list = None):
@@ -2803,6 +2810,130 @@ async def review_escalation():
         except Exception as e:
             print(f"review escalation error: {e}")
         await asyncio.sleep(60)
+
+# ══════════════════════════════════════════════════════════════════
+# /nova — เมนูกลาง: ถามว่าอยากทำอะไร แล้วพาไปทำต่อ
+# ══════════════════════════════════════════════════════════════════
+class SearchModal(discord.ui.Modal, title="🔍 ค้นหางาน"):
+    คำค้น = discord.ui.TextInput(label="คำที่จะค้นหา", placeholder="ชื่องานหรือหมายเหตุ เช่น BIC หรือ Topps",
+                                  required=True, max_length=100)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        try:
+            embed = await build_search_embed(self.คำค้น.value, interaction.guild_id)
+            await interaction.edit_original_response(content=None, embed=embed, view=None)
+        except Exception as e:
+            await interaction.edit_original_response(content=f"❌ เกิดข้อผิดพลาด: {e}", embed=None, view=None)
+
+class HubView(discord.ui.View):
+    """เมนู /nova — ปุ่มแต่ละอันพาเข้าสู่ขั้นตอนนั้นต่อในข้อความเดิม (เห็นเฉพาะคนที่เรียก)"""
+    def __init__(self, member, is_team: bool, owner_id: int):
+        super().__init__(timeout=600)
+        self.member, self.is_team, self.owner_id = member, is_team, owner_id
+        specs = [("➕ สร้างงานใหม่", self._new, discord.ButtonStyle.success, 0, True)]
+        if member:
+            specs.append(("📋 งานของฉัน", self._mine, discord.ButtonStyle.primary, 0, True))
+        specs += [("📊 ภาพรวมทีม", self._overview, discord.ButtonStyle.primary, 0, True),
+                  ("⚠️ งานเลยกำหนด", self._overdue, discord.ButtonStyle.danger, 1, True),
+                  ("📅 ปฏิทิน", self._calendar, discord.ButtonStyle.secondary, 1, True),
+                  ("🔍 ค้นหางาน", self._search, discord.ButtonStyle.secondary, 1, True),
+                  ("✏️ แก้ไขงาน", self._edit, discord.ButtonStyle.secondary, 2, is_team),
+                  ("🔄 เปลี่ยนสถานะ", self._status, discord.ButtonStyle.secondary, 2, is_team)]
+        for label, cb, style, row, show in specs:
+            if show:
+                b = discord.ui.Button(label=label, style=style, row=row)
+                b.callback = cb
+                self.add_item(b)
+        close = discord.ui.Button(label="✖ ปิด", style=discord.ButtonStyle.secondary, row=3)
+        async def _close(i: discord.Interaction):
+            await i.response.edit_message(content="ปิดเมนูแล้ว พิมพ์ `/nova` เพื่อเรียกใหม่ได้เสมอครับ", embed=None, view=None)
+        close.callback = _close
+        self.add_item(close)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id == self.owner_id
+
+    async def _fail(self, interaction: discord.Interaction, e: Exception):
+        msg = f"❌ เกิดข้อผิดพลาด: {e}"
+        if interaction.response.is_done():
+            await interaction.edit_original_response(content=msg, embed=None, view=None)
+        else:
+            await interaction.response.edit_message(content=msg, embed=None, view=None)
+
+    async def _new(self, interaction: discord.Interaction):
+        start = newcard_start(interaction)
+        if start is None:
+            await interaction.response.send_message(RATE_LIMIT_TEXT, ephemeral=True)
+            return
+        await interaction.response.edit_message(content=start[0], embed=None, view=start[1])
+
+    async def _mine(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        try:
+            view = await build_mywork_view(self.member)
+            await interaction.edit_original_response(content=None, embed=view.build_embed(), view=view.view_or_none())
+        except Exception as e:
+            await self._fail(interaction, e)
+
+    async def _overview(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        try:
+            active = await get_active_entries(scope_names(interaction.guild_id))
+            embed = build_summary_embed("📋 งานที่ยังไม่เสร็จ", 0x7F77DD, datetime.now(TZ), active)
+            await interaction.edit_original_response(content=None, embed=embed, view=StatusView())
+        except Exception as e:
+            await self._fail(interaction, e)
+
+    async def _overdue(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        try:
+            view = await build_overdue_view(interaction.guild_id)
+            await interaction.edit_original_response(content=None, embed=view.build_embed(), view=view.view_or_none())
+        except Exception as e:
+            await self._fail(interaction, e)
+
+    async def _calendar(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        try:
+            now = datetime.now(TZ)
+            view = CalendarView("month", now.year, now.month, _week_start_of(now.date()), None, [],
+                                scope_names(interaction.guild_id))
+            file, items = await view._build()
+            view._sync(items)
+            await interaction.edit_original_response(content=view._caption(), embed=None, attachments=[file], view=view)
+        except Exception as e:
+            await self._fail(interaction, e)
+
+    async def _search(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(SearchModal())
+
+    async def _edit(self, interaction: discord.Interaction):
+        intro = "**✏️ แก้ไขงาน** — ต้องการแก้ไขงานของใคร?"
+        view = member_flow_view(scope_names(interaction.guild_id), lambda ns: EditMemberSelectView(ns), intro)
+        await interaction.response.edit_message(content=intro, embed=None, view=view)
+
+    async def _status(self, interaction: discord.Interaction):
+        intro = "**🔄 เปลี่ยนสถานะงาน** — เลือกสมาชิกที่ต้องการอัปเดตสถานะ"
+        view = member_flow_view(scope_names(interaction.guild_id), lambda ns: MemberForStatusView(ns), intro)
+        await interaction.response.edit_message(content=intro, embed=None, view=view)
+
+@tree.command(name="nova", description="เรียก NOVA — เลือกสิ่งที่อยากทำ แล้วพาไปทำต่อ")
+async def nova_command(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    member = DISCORD_ID_TO_MEMBER.get(interaction.user.id)
+    text = f"👋 สวัสดีครับ{(' คุณ' + member) if member else ''} ให้ NOVA ช่วยอะไรดีครับ?"
+    if member:
+        try:
+            cards = await fetch_member_cards(member)
+            now = datetime.now(TZ)
+            overdue = sum(1 for c in cards if c.get("due") and
+                          datetime.fromisoformat(c["due"].replace("Z", "+00:00")).astimezone(TZ) < now)
+            text += (f"\nตอนนี้คุณมีงานค้าง **{len(cards)}** งาน" + (f" • ⚠️ เลยกำหนด **{overdue}** งาน" if overdue else "")
+                     if cards else "\nตอนนี้คุณไม่มีงานค้างเลย 🎉")
+        except Exception as e:
+            print(f"nova hub summary error: {e}")
+    await interaction.followup.send(text, view=HubView(member, is_team_member(interaction), interaction.user.id), ephemeral=True)
 
 _background_tasks_started = False
 
