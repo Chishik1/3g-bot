@@ -218,6 +218,10 @@ def task_line(icon: str, name: str, when: str = None, owner: str = None, extra: 
     parts = [p for p in (when, owner) if p] + [name]
     return f"{icon} " + " • ".join(parts) + extra
 
+def when_label(dt: datetime) -> str:
+    """วันที่ + เวลา + เวลาที่เหลือ เช่น '15/12 18:00 (ใน 1 วัน)' ('ทั้งวัน' = 23:59)"""
+    return f"{dt.day}/{dt.month} {format_due_time(dt)} ({rel_time(dt)})"
+
 def rel_time(dt: datetime) -> str:
     return f"<t:{int(dt.timestamp())}:R>"  # Discord แสดงเป็น "ใน 7 ชั่วโมง" / "3 วันที่แล้ว" และอัปเดตเอง
 
@@ -406,44 +410,70 @@ def _due_phrase(due: datetime, now: datetime) -> str:
         return f"พรุ่งนี้{clock}"
     return f"{due.day}/{due.month}{clock}"
 
-def build_summary_embed(title: str, color: int, now: datetime, active: dict) -> discord.Embed:
-    """สรุปแบบย่อ: ต่อคนโชว์จำนวน + เฉพาะงานเลยกำหนด/ใกล้ครบ (ไม่เกิน SUMMARY_MAX_PER_PERSON) ที่เหลือชี้ไป /mywork"""
-    embed = discord.Embed(title=title, color=color, timestamp=now)
+SUMMARY_EMBED_BUDGET = 5400  # Discord จำกัดตัวอักษรรวมต่อ embed ที่ 6000 — เกินแล้วขึ้น embed ต่อไป
+
+def _summary_line(e: dict, now: datetime) -> str:
+    name = e["name"] if len(e["name"]) <= 100 else e["name"][:99] + "…"
+    cross = " 🔗" if e["cross"] else ""
+    if e["due"] is None:
+        return task_line("🔄" if e["doing"] else "📋", name, "ไม่มีกำหนด", extra=cross)
+    icon = "⚠️" if e["due"] < now else ("🔄" if e["doing"] else "⏳")
+    return task_line(icon, name, when_label(e["due"]), extra=cross)
+
+def _chunk_lines(lines: list) -> list:
+    chunks, cur = [], ""
+    for line in lines:
+        line = line if len(line) <= 1000 else line[:997] + "…"
+        if cur and len(cur) + len(line) + 1 > 1024:
+            chunks.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+def build_summary_embeds(title: str, color: int, now: datetime, active: dict) -> list:
+    """สรุปงานค้างครบทุกงาน แยกรายคน เรียงเลยกำหนด → ใกล้ครบ → ไม่มีกำหนด พร้อมวันที่/เวลา
+    ถ้ายาวเกินขีดจำกัดของ Discord จะแบ่งเป็นหลาย embed (ส่งต่อกันตามลำดับ)"""
+    first = discord.Embed(title=title, color=color, timestamp=now)
     if not active:
-        embed.description = "ไม่มีงานค้างเลย ดีเยี่ยม 🎉"
-        return embed
+        first.description = "ไม่มีงานค้างเลย ดีเยี่ยม 🎉"
+        return [first]
     soon_limit = now + timedelta(hours=SOON_HOURS)
     total = overdue_all = soon_all = 0
     blocks = []
     for member in [m for m in PEOPLE if m in active] + [m for m in active if m not in PEOPLE]:
-        entries = active[member]
+        entries = sorted(active[member], key=lambda e: (e["due"] is None, e["due"] or now))
         overdue = [e for e in entries if e["due"] and e["due"] < now]
         soon = [e for e in entries if e["due"] and now <= e["due"] <= soon_limit]
         total += len(entries); overdue_all += len(overdue); soon_all += len(soon)
-        shown = sorted(overdue + soon, key=lambda e: e["due"])[:SUMMARY_MAX_PER_PERSON]
-        lines, seen = [], {}
-        for e in shown:
-            name = e["name"] if len(e["name"]) <= 60 else e["name"][:59] + "…"
-            line = task_line("⚠️" if e["due"] < now else "⏳", name, rel_time(e["due"]), extra=" 🔗" if e["cross"] else "")
-            if line in seen:
-                seen[line] += 1
-            else:
-                seen[line] = 1
-                lines.append(line)
-        lines = [f"{l} ×{seen[l]}" if seen[l] > 1 else l for l in lines]
-        rest = len(entries) - len(shown)
-        if rest:
-            lines.append(f"+ อีก {rest} งาน → `/mywork ชื่อ:{member}`")
         tag = ""
         if overdue or soon:
             tag = " (" + " · ".join(x for x in (f"⚠️ เลย {len(overdue)}" if overdue else "",
                                                  f"⏳ ใกล้ครบ {len(soon)}" if soon else "") if x) + ")"
-        blocks.append((f"{AVATARS.get(member, '')} {member} — {len(entries)} งาน{tag}", lines))
-    embed.title += f" ({total} งาน)"
-    embed.description = f"⚠️ เลยกำหนด **{overdue_all}** • ⏳ ครบภายใน {SOON_HOURS} ชม. **{soon_all}**"
+        blocks.append((f"{AVATARS.get(member, '')} {member} — {len(entries)} งาน{tag}",
+                       [_summary_line(e, now) for e in entries]))
+    first.title += f" ({total} งาน)"
+    first.description = f"⚠️ เลยกำหนด **{overdue_all}** • ⏳ ครบภายใน {SOON_HOURS} ชม. **{soon_all}**"
+    embeds = [first]
     for name, lines in blocks:
-        add_lines_fields(embed, name, lines)
-    return embed
+        for n, chunk in enumerate(_chunk_lines(lines)):
+            fname = name if n == 0 else f"{name} (ต่อ)"
+            cur = embeds[-1]
+            if len(cur.fields) >= 25 or len(cur) + len(fname) + len(chunk) > SUMMARY_EMBED_BUDGET:
+                cur = discord.Embed(title=f"{title} (ต่อ)", color=color, timestamp=now)
+                embeds.append(cur)
+            cur.add_field(name=fname, value=chunk, inline=False)
+    return embeds
+
+async def send_summary(send, embeds: list, **kw):
+    """ส่ง embed สรุปต่อกันตามลำดับ ปุ่ม 'ดูงานเลยกำหนด' อยู่ที่ข้อความสุดท้าย"""
+    for n, e in enumerate(embeds):
+        extra = dict(kw)
+        if n == len(embeds) - 1:
+            extra["view"] = StatusView()
+        await send(embed=e, **extra)
 
 def add_lines_fields(embed: discord.Embed, name: str, lines: list):
     """ใส่รายการเป็น field โดยแบ่งเป็นหลาย field เมื่อยาวเกิน 1024 ตัวอักษร (ขีดจำกัดของ Discord)
@@ -471,8 +501,8 @@ async def status_command(interaction: discord.Interaction):
     await interaction.response.defer()
     try:
         active = await get_active_entries(scope_names(interaction.guild_id))
-        embed = build_summary_embed("📋 งานที่ยังไม่เสร็จ", C_INFO, datetime.now(TZ), active)
-        await interaction.followup.send(embed=embed, view=StatusView())
+        await send_summary(interaction.followup.send,
+                           build_summary_embeds("📋 งานที่ยังไม่เสร็จ", C_INFO, datetime.now(TZ), active))
     except Exception as e:
         await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}")
 
@@ -563,7 +593,7 @@ def build_alert_embed(items: list, now: datetime) -> discord.Embed:
         name = c["name"] if len(c["name"]) <= 70 else c["name"][:69] + "…"
         who = f"{AVATARS.get(it['owner'], '')} {it['owner']}" if it["owner"] else "ทีม"
         label = name.replace("[", "\\[").replace("]", "\\]")  # วงเล็บเหลี่ยมในชื่องานทำให้ลิงก์ markdown พัง
-        lines.append(task_line("⏳", f"[{label}]({c['url']})", rel_time(it["due"]), who))
+        lines.append(task_line("⏳", f"[{label}]({c['url']})", when_label(it["due"]), who))
     embed = discord.Embed(title=f"{ALERT_TITLE} ({len(items)} งาน)", color=C_ALERT, timestamp=now,
                           description="\n".join(lines)[:4000])
     embed.set_footer(text="เสร็จแล้วเลือกจากเมนูด้านล่างได้เลย (เลือกหลายงานได้ ต้องกดยืนยัน)")
@@ -636,8 +666,8 @@ async def deadline_alert():
 async def post_daily_summary(cid: int, names: list, now: datetime, title_prefix: str = ""):
     channel = client.get_channel(cid) or await client.fetch_channel(cid)
     active = await get_active_entries(names)
-    embed = build_summary_embed(f"{title_prefix}⏰ สรุปงานประจำวัน — {now.strftime('%-H:%M น.')}", C_WARN, now, active)
-    await channel.send(embed=embed, view=StatusView())
+    embeds = build_summary_embeds(f"{title_prefix}⏰ สรุปงานประจำวัน — {now.strftime('%-H:%M น.')}", C_WARN, now, active)
+    await send_summary(channel.send, embeds)
 
 # ── background: daily notify (ใช้ last_sent กันยิงซ้ำ) ───────────
 NO_SUMMARY_WEEKDAYS = {6}  # วันอาทิตย์ไม่ส่งสรุปประจำวัน (ห้องกลางและ DM) — เหลือเฉพาะแจ้งเตือนงานใกล้เดดไลน์
@@ -1543,7 +1573,7 @@ class MyWorkView(discord.ui.View):
                 lines.append(task_line("🧹", name, f"เงียบมา {days} วัน", owner))
             elif dd is not None:
                 icon = "⚠️" if dd < now else ("🔄" if "กำลังทำ" in c["list_name"] else "⏳")
-                lines.append(task_line(icon, name, rel_time(dd), owner))
+                lines.append(task_line(icon, name, when_label(dd), owner))
             else:
                 lines.append(task_line("🔄" if "กำลังทำ" in c["list_name"] else "📋", name, "ไม่มีกำหนด", owner))
         embed.description = "\n".join(lines)[:4000]
@@ -1756,7 +1786,7 @@ async def send_personal_summaries(now: datetime, h: int, mn: int, test: bool = F
                     lines.append(task_line("🔄" if "กำลังทำ" in c["list_name"] else "📋", name, "ไม่มีกำหนด"))
                 else:
                     icon = "⚠️" if overdue else ("🔄" if "กำลังทำ" in c["list_name"] else "⏳")
-                    lines.append(task_line(icon, name, rel_time(dd)))
+                    lines.append(task_line(icon, name, when_label(dd)))
             text = "\n".join(lines)
             if len(text) > 3900:
                 text = text[:3900].rsplit("\n", 1)[0] + "\n…"
@@ -1823,7 +1853,7 @@ async def build_search_embed(keyword_raw: str, guild_id) -> discord.Embed:
         owner = f"{AVATARS.get(who, '')} {who}" if who else list_name
         dd = due_dt_of(c)
         icon = "🔄" if "กำลังทำ" in list_name else ("⚠️" if dd and dd < now else "⏳" if dd else "📋")
-        lines.append(task_line(icon, name, rel_time(dd) if dd else "ไม่มีกำหนด", owner))
+        lines.append(task_line(icon, name, when_label(dd) if dd else "ไม่มีกำหนด", owner))
     embed.description = "\n".join(lines)[:4000]
     if len(matches) > 25:
         embed.set_footer(text=f"แสดง 25 จาก {len(matches)} งาน เรียงตามความเร่งด่วน")
@@ -2562,7 +2592,7 @@ def build_agenda_embed(mode: str, year: int, month: int, week_start, items: list
         return task_line(icon, name, format_due_time(it["due"]), who)
 
     if late:
-        lines = [task_line("⚠️", it["name"] if len(it["name"]) <= 90 else it["name"][:89] + "…", rel_time(it["due"]),
+        lines = [task_line("⚠️", it["name"] if len(it["name"]) <= 90 else it["name"][:89] + "…", when_label(it["due"]),
                            f"{AVATARS.get(it['member'], '⚪')} {it['member'] or 'ยังไม่ระบุ'}") for it in late[:10]]
         if len(late) > 10:
             lines.append(f"…และอีก {len(late) - 10} งาน")
@@ -3116,8 +3146,11 @@ class HubView(discord.ui.View):
         await interaction.response.defer()
         try:
             active = await get_active_entries(scope_names(interaction.guild_id))
-            embed = build_summary_embed("📋 งานที่ยังไม่เสร็จ", C_INFO, datetime.now(TZ), active)
-            await interaction.edit_original_response(content=None, embed=embed, view=StatusView())
+            embeds = build_summary_embeds("📋 งานที่ยังไม่เสร็จ", C_INFO, datetime.now(TZ), active)
+            await interaction.edit_original_response(content=None, embed=embeds[0],
+                                                     view=StatusView() if len(embeds) == 1 else None)
+            if len(embeds) > 1:
+                await send_summary(interaction.followup.send, embeds[1:], ephemeral=True)
         except Exception as e:
             await self._fail(interaction, e)
 
@@ -3228,8 +3261,8 @@ class PanelView(discord.ui.View):
     async def btn_overview(self, interaction: discord.Interaction, button: discord.ui.Button):
         async def work():
             active = await get_active_entries(scope_names(interaction.guild_id))
-            embed = build_summary_embed("📋 งานที่ยังไม่เสร็จ", C_INFO, datetime.now(TZ), active)
-            await interaction.followup.send(embed=embed, view=StatusView(), ephemeral=True)
+            await send_summary(interaction.followup.send,
+                               build_summary_embeds("📋 งานที่ยังไม่เสร็จ", C_INFO, datetime.now(TZ), active), ephemeral=True)
         await self._ephemeral(interaction, work)
 
     @discord.ui.button(label="⚠️ งานเลยกำหนด", style=discord.ButtonStyle.danger, custom_id="nova:panel:overdue", row=1)
