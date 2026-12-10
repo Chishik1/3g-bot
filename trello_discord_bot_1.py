@@ -23,7 +23,7 @@ NOTIFY_CHANNEL_ID = int(os.environ["NOTIFY_CHANNEL_ID"])
 
 TRELLO_BASE = "https://api.trello.com/1"
 TZ = pytz.timezone("Asia/Bangkok")
-NOTIFY_TIMES = [(10, 0), (12, 30), (18, 0)]  # ชั่วโมง, นาที
+NOTIFY_TIMES = [(10, 15), (12, 30), (18, 0)]  # ชั่วโมง, นาที — รอบแรกของวันส่งสรุปปฏิทินพ่วงด้วย
 
 # ── ข้อมูลสมาชิก (เพิ่ม/แก้ตรงนี้ที่เดียว) ──────────────────────
 # ชื่อ = ชื่อที่อยู่ในชื่อลิสต์ Trello ของคนนั้น, id = Discord user ID (4ก เป็นลิสต์กลาง ไม่มี id)
@@ -663,6 +663,9 @@ async def daily_notify():
                     try:
                         await post_daily_summary(cid, names, now)
                         print(f"✓ แจ้งเตือนประจำเวลา {h}:{mn:02d} สำเร็จ (channel {cid})")
+                        if (h, mn) == NOTIFY_TIMES[0]:  # รอบแรกของวัน: พ่วงสรุปปฏิทิน
+                            channel = client.get_channel(cid) or await client.fetch_channel(cid)
+                            await post_daily_calendar(channel, names)
                     except Exception as e:
                         print(f"notify error (channel {cid}): {e}")
                 await send_personal_summaries(now, h, mn)
@@ -1673,7 +1676,7 @@ async def mywork_command(interaction: discord.Interaction, ชื่อ: app_com
         await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
 
 # ── DM สรุปงานตอนเช้า ─────────────────────────────────────────────
-MORNING_DM_TIME = (10, 0)
+MORNING_DM_TIME = NOTIFY_TIMES[0]  # DM ทักทายตอนเช้า = รอบสรุปแรกของวัน
 
 # ── การมอบหมายงานใหม่: DM แจ้งทันที (ลิสต์กลางอย่าง 4ก/ทีมวีดีโอ = DM ทุกคนในทีมนั้นแยกกัน) ────
 async def notify_assignment(member: str, task_text: str, due_display: str = None,
@@ -2528,7 +2531,8 @@ def _day_label(day, today) -> str:
     rel = "วันนี้" if day == today else "พรุ่งนี้" if day == today + timedelta(days=1) else ""
     return f"{rel + ' • ' if rel else ''}{dow} {day.day} {THAI_MONTH_SHORT[day.month - 1]}"
 
-def build_agenda_embed(mode: str, year: int, month: int, week_start, items: list, member_filter: str = None) -> discord.Embed:
+def build_agenda_embed(mode: str, year: int, month: int, week_start, items: list, member_filter: str = None,
+                       title_override: str = None, overdue_all: bool = False) -> discord.Embed:
     """รายการงานของช่วงที่ดู (เดือน/สัปดาห์) เป็นข้อความ: งานเลยกำหนดก่อน แล้วเรียงตามวัน"""
     now = datetime.now(TZ)
     today = now.date()
@@ -2539,13 +2543,15 @@ def build_agenda_embed(mode: str, year: int, month: int, week_start, items: list
     else:
         rng = [i for i in items if i["due"].year == year and i["due"].month == month]
         title = f"📅 {THAI_MONTHS[month - 1]} {year + 543} ({len(rng)} งาน)"
+    if title_override:  # หัวข้อกำหนดเอง ใส่จำนวนงานช่วงที่ดูให้
+        title = f"{title_override} ({len(rng)} งาน)"
     if member_filter:
         title += f" • {member_filter}"
     embed = discord.Embed(title=title, color=C_INFO, timestamp=now)
-    if not rng:
+    late = [i for i in (items if overdue_all else rng) if i["due"] < now]
+    if not rng and not late:
         embed.description = "ไม่มีงานที่ครบกำหนดในช่วงนี้ 🎉"
         return embed
-    late = [i for i in rng if i["due"] < now]
     today_n = sum(1 for i in rng if i["due"] >= now and i["due"].date() == today)
     embed.description = " • ".join(x for x in (f"⚠️ เลยกำหนด **{len(late)}**" if late else "",
                                                 f"⏳ วันนี้ **{today_n}**" if today_n else "") if x) or None
@@ -2752,6 +2758,14 @@ def build_week_embed(items: list, week_start, overdue_count: int) -> discord.Emb
     if overdue_count:
         embed.set_footer(text=f"⚠️ มีงานเลยกำหนดค้างอยู่ {overdue_count} งาน ดูได้ที่ปุ่ม ⚠️ ใต้ /status")
     return embed
+
+async def post_daily_calendar(channel, names: list = None):
+    """สรุปปฏิทิน 7 วันข้างหน้า (เริ่มวันนี้) พร้อมงานเลยกำหนดทั้งหมด — ส่งพ่วงกับสรุปรอบแรกของวัน"""
+    now = datetime.now(TZ)
+    start = now.date()
+    file, items = await build_week_message(start, None, names)
+    embed = build_agenda_embed("week", start.year, start.month, start, items, title_override="📅 ปฏิทิน 7 วันข้างหน้า", overdue_all=True)
+    await channel.send(embed=embed, file=file, view=StatusView())
 
 async def post_weekly_digest(channel, names: list = None):
     now = datetime.now(TZ)
@@ -3255,14 +3269,14 @@ async def on_ready():
     if _background_tasks_started:
         return
     _background_tasks_started = True
-    print(f"⏰ แจ้งเตือนทุกวัน เวลา 10:00, 12:30, 18:00 น.")
+    print("⏰ สรุปงานทุกวัน (เว้นวันอาทิตย์) เวลา 10:15, 12:30, 18:00 น.")
     client.loop.create_task(daily_notify())
     client.loop.create_task(deadline_alert())
     client.loop.create_task(review_escalation())
-    client.loop.create_task(weekly_calendar_digest())
+    # สรุปปฏิทินวันจันทร์ 09:00 ยกเลิก: ปฏิทินพ่วงกับสรุปรอบแรกทุกวันแล้ว (weekly_calendar_digest ยังอยู่ในโค้ดแต่ไม่ถูกเรียก)
     client.loop.create_task(stale_report_loop())
     print("🚨 เปิดระบบแจ้งเตือน deadline ล่วงหน้า 24 ชั่วโมงแล้ว")
-    print("☀️ เปิดระบบ DM สรุปงานส่วนตัว 10:00 / 12:30 / 18:00 น. แล้ว")
+    print("☀️ เปิดระบบ DM สรุปงานส่วนตัว 10:15 / 12:30 / 18:00 น. แล้ว")
     print("🖼️ เปิดระบบแจ้งเตือนตรวจสอบรูปแล้ว")
     print("🗓️ เปิดระบบสรุปปฏิทินสัปดาห์ทุกเช้าวันจันทร์แล้ว")
 
