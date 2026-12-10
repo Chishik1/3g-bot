@@ -367,6 +367,108 @@ async def complete_cards(card_ids: list, done_list_id: str, user, skip_channel_i
         await announce_done(items, user, skip_channel_id)
     return moved, failed
 
+def _target_list_id(lists: dict, member: str):
+    """ลิสต์ปลายทางของคน/ทีม: เอาลิสต์ 'รอดำเนินการ' ก่อน ไม่เจอค่อยเอาลิสต์แรกที่มีชื่อ"""
+    return next((lid for lname, lid in lists.items()
+                 if member in lname and "เสร็จ" not in lname and "กำลังทำ" not in lname), None) \
+        or next((lid for lname, lid in lists.items() if member in lname), None)
+
+def _reassign_desc(desc: str, old_owner, new_member: str) -> str:
+    """แก้บรรทัด 'ผู้รับผิดชอบ:' ในรายละเอียดการ์ดตอนย้ายเจ้าของ (ไม่งั้นการแท็กยังตามไปที่ทีมเดิม)"""
+    tokens = parse_assignees(desc)
+    if not tokens:
+        return desc
+    team_tok = "ทีม:" + PEOPLE[new_member]["team"]
+    kept = [t for t in tokens if t not in (old_owner, team_tok, new_member)]
+    first = new_member if PEOPLE[new_member]["id"] else team_tok
+    line = "ผู้รับผิดชอบ: " + ", ".join([first] + kept)
+    return ASSIGNEES_RE.sub(lambda m: line, desc, count=1)
+
+def _reassign_card_sync(card_id: str, list_id: str, desc: str = None):
+    body = {"idList": list_id}
+    if desc is not None:
+        body["desc"] = desc
+    r = _request_with_retry("PUT", f"{TRELLO_BASE}/cards/{card_id}",
+                            params={"key": TRELLO_API_KEY, "token": TRELLO_TOKEN}, json=body)
+    return r.json()
+
+async def announce_reassign(moved: list, new_member: str, actor, claim: bool):
+    """ประกาศห้องกลางว่าใครรับ/มอบหมายงานอะไรจากใครไปให้ใคร (เฉพาะห้องที่เห็นทีมที่เกี่ยวข้อง)"""
+    try:
+        to = f"{AVATARS.get(new_member, '')} {new_member}"
+        title = f"🙋 {actor.display_name} รับงาน" if claim else f"🔁 {actor.display_name} มอบหมายงานให้ {to}"
+        for _gid, cid, names in notify_targets():
+            vis = [(c, o) for c, o in moved if o is None or o in names or new_member in names]
+            if not vis:
+                continue
+            lines = []
+            for c, o in vis[:25]:
+                dd = due_dt_of(c)
+                frm = f"{AVATARS.get(o, '')} {o}" if o else "ไม่ระบุ"
+                nm = c["name"] if len(c["name"]) <= 90 else c["name"][:89] + "…"
+                lines.append(task_line("🔁", nm, when_label(dd) if dd else "ไม่มีกำหนด", f"{frm} → {to}"))
+            if len(vis) > 25:
+                lines.append(f"…และอีก {len(vis) - 25} งาน")
+            embed = discord.Embed(title=title + (f" ({len(vis)} งาน)" if len(vis) > 1 else ""),
+                                  description="\n".join(lines)[:4000], color=C_INFO, timestamp=datetime.now(TZ))
+            try:
+                channel = client.get_channel(cid) or await client.fetch_channel(cid)
+                await channel.send(embed=embed)
+            except Exception as e:
+                print(f"announce_reassign send error (channel {cid}): {e}")
+    except Exception as e:
+        print(f"announce_reassign error: {e}")
+
+async def notify_reassigned(new_member: str, cards: list, actor):
+    """DM คนที่ได้รับมอบหมายงาน (ข้ามถ้าส่งคืนให้ลิสต์กลางของทีม)"""
+    uid = MEMBER_DISCORD_IDS.get(new_member)
+    if not uid:
+        return
+    try:
+        lines = []
+        for c in cards[:25]:
+            dd = due_dt_of(c)
+            nm = c["name"] if len(c["name"]) <= 100 else c["name"][:99] + "…"
+            lines.append(task_line("⏳" if dd else "📋", nm, when_label(dd) if dd else "ไม่มีกำหนด"))
+        embed = discord.Embed(title=f"📥 {actor.display_name} มอบหมายงานให้คุณ" + (f" ({len(cards)} งาน)" if len(cards) > 1 else ""),
+                              description="\n".join(lines)[:4000], color=C_INFO, timestamp=datetime.now(TZ))
+        user = client.get_user(uid) or await client.fetch_user(uid)
+        await user.send(embed=embed)
+    except Exception as e:
+        print(f"notify_reassigned error ({new_member}): {e}")
+
+async def reassign_cards(card_ids: list, new_member: str, actor):
+    """ย้ายการ์ดไปเป็นของ new_member (คนหรือลิสต์กลางของทีม) — แก้ผู้รับผิดชอบในรายละเอียด ประกาศห้องกลาง และ DM
+    คืน (moved, failed) เป็นรายการ card dict"""
+    lists = await get_lists()
+    id_to_name = {v: k for k, v in lists.items()}
+    done_ids = {v for k, v in lists.items() if "เสร็จ" in k}
+    target = _target_list_id(lists, new_member)
+    if not target:
+        raise ValueError(f"ไม่พบลิสต์ของ {new_member} ในบอร์ด")
+    wanted = set(card_ids)
+    loop = asyncio.get_running_loop()
+    moved, failed = [], []
+    for c in await get_all_cards():
+        if c["id"] not in wanted or c["idList"] in done_ids or c["idList"] == target:
+            continue
+        old_owner = _member_of_list(id_to_name.get(c["idList"], ""))
+        desc = c.get("desc") or ""
+        new_desc = _reassign_desc(desc, old_owner, new_member)
+        try:
+            await loop.run_in_executor(None, partial(_reassign_card_sync, c["id"], target, new_desc if new_desc != desc else None))
+            moved.append((c, old_owner))
+        except Exception as e:
+            print(f"reassign error ({c['id']}): {e}")
+            failed.append(c)
+    invalidate_cache()
+    if moved:
+        claim = DISCORD_ID_TO_MEMBER.get(actor.id) == new_member
+        await announce_reassign(moved, new_member, actor, claim)
+        if not claim:
+            await notify_reassigned(new_member, [c for c, _ in moved], actor)
+    return [c for c, _ in moved], failed
+
 async def complete_card(card_id: str, done_list_id: str, user, card_name: str = None, skip_channel_id: int = None):
     """ย้ายการ์ดใบเดียวไป 'เสร็จแล้ว' (ปุ่ม/คำสั่งที่ทำทีละงาน)"""
     moved, failed = await complete_cards([card_id], done_list_id, user, skip_channel_id)
@@ -1497,7 +1599,7 @@ class QuickDoneView(discord.ui.View):
 class MyWorkDoneSelect(discord.ui.Select):
     def __init__(self, owner, page_cards: list):
         options = _done_options(page_cards)
-        super().__init__(placeholder="เลือกงานที่ทำเสร็จแล้ว (เลือกได้หลายงาน)...", options=options,
+        super().__init__(placeholder=owner.select_placeholder, options=options,
                          min_values=1, max_values=len(options))
         self.owner = owner
 
@@ -1505,6 +1607,8 @@ class MyWorkDoneSelect(discord.ui.Select):
         await self.owner.on_done(interaction, list(interaction.data.get("values") or []))
 
 class MyWorkView(discord.ui.View):
+    select_placeholder = "เลือกงานที่ทำเสร็จแล้ว (เลือกได้หลายงาน)..."
+
     """รายการงานส่วนตัว: แสดงทีละหน้า (25 งาน) เลือกกดเสร็จหลายงาน (ต้องยืนยัน) และสลับมุมมองได้
     modes = [{"label", "title", "empty_text", "cards", "show_age"}] — label คือชื่อปุ่มที่ใช้สลับไปมุมมองนั้น"""
     def __init__(self, member: str, modes: list, show_owner: bool = False, start: int = 0):
@@ -1530,11 +1634,8 @@ class MyWorkView(discord.ui.View):
         self.clear_items()
         self.page = min(self.page, self.pages - 1)
         if self.pending:
-            ok = discord.ui.Button(label=f"✅ ยืนยัน เสร็จแล้ว {len(self.pending)} งาน", style=discord.ButtonStyle.success)
-            back = discord.ui.Button(label="❌ ยกเลิก", style=discord.ButtonStyle.secondary)
-            ok.callback, back.callback = self._confirm, self._cancel
-            self.add_item(ok)
-            self.add_item(back)
+            for item in self._pending_items():
+                self.add_item(item)
             return
         if self.cards:
             self.add_item(MyWorkDoneSelect(self, self._page_cards()))
@@ -1553,6 +1654,23 @@ class MyWorkView(discord.ui.View):
 
     def view_or_none(self):
         return self if self.children else None
+
+    # ── การกระทำกับงานที่เลือก (ค่าเริ่มต้น = กดเสร็จ) คลาสลูกเปลี่ยนได้ ──
+    def confirm_prompt(self, names: list) -> str:
+        return _confirm_text(names)
+
+    def _pending_items(self) -> list:
+        ok = discord.ui.Button(label=f"✅ ยืนยัน เสร็จแล้ว {len(self.pending)} งาน", style=discord.ButtonStyle.success)
+        back = discord.ui.Button(label="❌ ยกเลิก", style=discord.ButtonStyle.secondary)
+        ok.callback, back.callback = self._confirm, self._cancel
+        return [ok, back]
+
+    async def perform(self, interaction: discord.Interaction, card_ids: list):
+        """คืน (ข้อความสรุป, id ของงานที่ออกจากรายการนี้แล้ว)"""
+        lists = await get_lists()
+        done_list = next((v for k, v in lists.items() if "เสร็จ" in k), None)
+        moved, failed = await complete_cards(card_ids, done_list, interaction.user)
+        return _done_summary([c["name"] for c in moved], failed), set(card_ids) - {c["id"] for c in failed}
 
     def build_embed(self) -> discord.Embed:
         spec = self.modes[self.mode]
@@ -1598,7 +1716,7 @@ class MyWorkView(discord.ui.View):
         self.pending = [c for c in self.cards if c["id"] in wanted]
         self._rebuild()
         await interaction.response.edit_message(
-            content=_confirm_text([c["name"] for c in self.pending]), embed=self.build_embed(), view=self)
+            content=self.confirm_prompt([c["name"] for c in self.pending]), embed=self.build_embed(), view=self)
 
     async def _cancel(self, interaction: discord.Interaction):
         self.pending = None
@@ -1610,20 +1728,14 @@ class MyWorkView(discord.ui.View):
         card_ids = [c["id"] for c in (self.pending or [])]
         self.pending = None
         try:
-            lists = await get_lists()
-            done_list = next((v for k, v in lists.items() if "เสร็จ" in k), None)
-            moved, failed = await complete_cards(card_ids, done_list, interaction.user)
-            gone = set(card_ids) - {c["id"] for c in failed}
+            summary, gone = await self.perform(interaction, card_ids)
             for m in self.modes:  # งานเดียวกันอาจอยู่ทั้งสองมุมมอง
                 m["cards"] = [c for c in m["cards"] if c["id"] not in gone]
             self._rebuild()
-            await interaction.edit_original_response(
-                content=_done_summary([c["name"] for c in moved], failed),
-                embed=self.build_embed(), view=self.view_or_none()
-            )
+            await interaction.edit_original_response(content=summary, embed=self.build_embed(), view=self.view_or_none())
         except Exception as e:
             self._rebuild()
-            await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
+            await interaction.edit_original_response(content=f"❌ เกิดข้อผิดพลาด: {e}", embed=self.build_embed(), view=self.view_or_none())
 
 async def build_mywork_view(member: str, start: int = 0) -> MyWorkView:
     """/mywork: มุมมอง 'ทั้งหมด' + ปุ่มสลับไป 'เงียบเกิน STALE_DAYS วัน' (รวมงานกลางของทีม)"""
@@ -1637,6 +1749,65 @@ async def build_mywork_view(member: str, start: int = 0) -> MyWorkView:
          "title": f"🧹 งานเงียบเกิน {STALE_DAYS} วัน — {AVATARS.get(member, '')} {member} (รวมงานกลางของทีม)",
          "empty_text": f"ไม่มีงานค้างนานเกิน {STALE_DAYS} วันเลย ดีเยี่ยม 🎉", "cards": stale, "show_age": True},
     ], start=start)
+
+class TeamAssignSelect(discord.ui.Select):
+    def __init__(self, owner, names: list):
+        super().__init__(placeholder="หรือมอบหมายให้คนอื่นในทีม...", row=1,
+                         options=[discord.SelectOption(label=f"{AVATARS.get(n, '')} {n}", value=n) for n in names])
+        self.owner = owner
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.owner.run_target(interaction, self.values[0])
+
+class ClaimView(MyWorkView):
+    """งานในลิสต์กลางของทีม: รับเป็นของตัวเอง หรือมอบหมายให้คนอื่นในทีม (เลือกหลายงานได้)"""
+    select_placeholder = "เลือกงานของทีมที่จะรับหรือมอบหมาย (เลือกหลายงานได้)..."
+
+    def __init__(self, member: str, cards: list, team: str):
+        self.me, self.team, self.target = member, team, member
+        self.mates = [n for n, p in PEOPLE.items() if p["team"] == team and p["id"] and n != member]
+        super().__init__(member, [{"label": "", "title": f"🙋 งานของทีม{team} ที่ยังไม่มีเจ้าของ", "cards": cards,
+                                   "empty_text": f"ไม่มีงานค้างในลิสต์กลางของทีม{team} 🎉", "show_age": False}])
+
+    def confirm_prompt(self, names: list) -> str:
+        shown = "\n".join(f"• {n[:90]}" for n in names[:15]) + (f"\n…และอีก {len(names) - 15} งาน" if len(names) > 15 else "")
+        return f"🙋 **เลือกแล้ว {len(names)} งาน**\n{shown}\nกด \"รับเป็นของฉัน\" หรือเลือกคนที่จะมอบหมายให้"
+
+    def _pending_items(self) -> list:
+        claim = discord.ui.Button(label=f"🙋 รับเป็นของฉัน ({len(self.pending)} งาน)", style=discord.ButtonStyle.success, row=0)
+        claim.callback = lambda i: self.run_target(i, self.me)
+        back = discord.ui.Button(label="❌ ยกเลิก", style=discord.ButtonStyle.secondary, row=2)
+        back.callback = self._cancel
+        items = [claim]
+        if self.mates:
+            items.append(TeamAssignSelect(self, self.mates))
+        return items + [back]
+
+    async def run_target(self, interaction: discord.Interaction, target: str):
+        self.target = target
+        await self._confirm(interaction)
+
+    async def perform(self, interaction: discord.Interaction, card_ids: list):
+        moved, failed = await reassign_cards(card_ids, self.target, interaction.user)
+        to = f"{AVATARS.get(self.target, '')} {self.target}"
+        text = ""
+        if moved:
+            text = (f"✅ ย้าย {len(moved)} งานให้ {to} แล้ว\n" + "\n".join(f"• {c['name'][:90]}" for c in moved[:15])
+                    + (f"\n…และอีก {len(moved) - 15} งาน" if len(moved) > 15 else ""))
+        if failed:
+            text += f"\n❌ ย้ายไม่สำเร็จ {len(failed)} งาน: " + ", ".join(c["name"][:40] for c in failed[:5])
+        return text or "ℹ️ งานที่เลือกอยู่กับ " + to + " อยู่แล้ว", set(card_ids) - {c["id"] for c in failed}
+
+async def build_claim_view(member: str) -> ClaimView:
+    team = PEOPLE[member]["team"]
+    cards, seen = [], set()
+    for n, p in PEOPLE.items():
+        if p["id"] is None and p["team"] == team:  # ลิสต์กลางของทีมนี้
+            for c in await fetch_member_cards(n):
+                if c["id"] not in seen:
+                    seen.add(c["id"])
+                    cards.append(c)
+    return ClaimView(member, sort_by_due(cards), team)
 
 async def get_overdue_cards(guild_id) -> list:
     """งานที่เลยกำหนดแล้วยังไม่เสร็จ ในขอบเขตของเซิร์ฟเวอร์นั้น เรียงจากเลยมานานสุด"""
@@ -2081,41 +2252,35 @@ class EditDateSelectView(discord.ui.View):
 
 # ── Reassign member ───────────────────────────────────────────────
 class ReassignMemberSelect(discord.ui.Select):
-    def __init__(self, card: dict):
+    def __init__(self, card: dict, names: list = None):
         options = [
             discord.SelectOption(label=f"{AVATARS.get(m,'')} {m}", value=m)
-            for m in MEMBERS
+            for m in (names or MEMBERS)
         ]
         super().__init__(placeholder="ย้ายให้ใคร?", options=options)
         self.card = card
 
     async def callback(self, interaction: discord.Interaction):
         new_member = self.values[0]
-        lists = await get_lists()
-        # หา list "รอดำเนินการ" ของคนนั้นก่อน ถ้าไม่เจอค่อยเอา list แรกที่มีชื่อ
-        target = next(
-            (lid for lname, lid in lists.items()
-             if new_member in lname and "เสร็จ" not in lname and "กำลังทำ" not in lname),
-            None
-        ) or next(
-            (lid for lname, lid in lists.items() if new_member in lname), None
-        )
-        if not target:
-            await interaction.response.edit_message(
-                content=f"❌ ไม่พบลิสต์ของ {new_member} ในบอร์ด", view=None
-            )
+        await interaction.response.defer()
+        try:
+            moved, failed = await reassign_cards([self.card["id"]], new_member, interaction.user)
+        except ValueError as e:
+            await interaction.edit_original_response(content=f"❌ {e}", view=None)
             return
-        await move_card(self.card["id"], target)
-        await notify_assignment(new_member, self.card["name"], interaction=interaction)
-        await interaction.response.edit_message(
-            content=f"✅ ย้าย **{self.card['name']}** ให้ {AVATARS.get(new_member,'')} {new_member} แล้ว!",
+        if failed and not moved:
+            await interaction.edit_original_response(content="❌ ย้ายการ์ดใน Trello ไม่สำเร็จ", view=None)
+            return
+        await interaction.edit_original_response(
+            content=(f"✅ ย้าย **{self.card['name']}** ให้ {AVATARS.get(new_member,'')} {new_member} แล้ว!"
+                     if moved else f"ℹ️ **{self.card['name']}** อยู่กับ {new_member} อยู่แล้ว"),
             view=None
         )
 
 class ReassignMemberView(discord.ui.View):
-    def __init__(self, card: dict):
+    def __init__(self, card: dict, names: list = None):
         super().__init__(timeout=600)
-        self.add_item(ReassignMemberSelect(card=card))
+        self.add_item(ReassignMemberSelect(card=card, names=names))
         add_cancel_button(self)
 
     async def on_timeout(self):
@@ -2152,7 +2317,7 @@ class EditOptionsView(discord.ui.View):
 
     @discord.ui.button(label="👤 ย้ายให้คนอื่น", style=discord.ButtonStyle.danger)
     async def btn_move(self, interaction: discord.Interaction, button: discord.ui.Button):
-        view = ReassignMemberView(card=self.card)
+        view = ReassignMemberView(card=self.card, names=scope_names(interaction.guild_id))
         await interaction.response.edit_message(
             content=f"**{self.card['name']}**\nต้องการมอบหมายให้ใคร?", view=view
         )
@@ -3204,6 +3369,7 @@ class HubView(discord.ui.View):
                   ("🔍 ค้นหางาน", self._search, discord.ButtonStyle.secondary, 1, True),
                   ("✏️ แก้ไขงาน", self._edit, discord.ButtonStyle.secondary, 2, is_team),
                   ("🔄 เปลี่ยนสถานะ", self._status, discord.ButtonStyle.secondary, 2, is_team),
+                  ("🙋 รับ/มอบหมายงานทีม", self._claim, discord.ButtonStyle.success, 2, bool(member)),
                   ("📌 โพสต์แผงปุ่มในห้องนี้", self._post_panel, discord.ButtonStyle.secondary, 3, is_team)]
         for label, cb, style, row, show in specs:
             if show:
@@ -3274,6 +3440,14 @@ class HubView(discord.ui.View):
 
     async def _search(self, interaction: discord.Interaction):
         await interaction.response.send_modal(SearchModal())
+
+    async def _claim(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        try:
+            view = await build_claim_view(self.member)
+            await interaction.edit_original_response(content=None, embed=view.build_embed(), view=view.view_or_none())
+        except Exception as e:
+            await self._fail(interaction, e)
 
     async def _post_panel(self, interaction: discord.Interaction):
         await interaction.response.defer()
@@ -3381,6 +3555,18 @@ class PanelView(discord.ui.View):
     @discord.ui.button(label="🔍 ค้นหา", style=discord.ButtonStyle.secondary, custom_id="nova:panel:search", row=1)
     async def btn_search(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(SearchModal(new_message=True))
+
+    @discord.ui.button(label="🙋 รับงานทีม", style=discord.ButtonStyle.success, custom_id="nova:panel:claim", row=1)
+    async def btn_claim(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async def work():
+            member = DISCORD_ID_TO_MEMBER.get(interaction.user.id)
+            if member is None:
+                await interaction.followup.send("❌ ฟีเจอร์นี้ใช้ได้เฉพาะสมาชิกแผนกที่อยู่ในรายชื่อทีมของ NOVA", ephemeral=True)
+                return
+            view = await build_claim_view(member)
+            kwargs = {"view": view} if view.children else {}
+            await interaction.followup.send(embed=view.build_embed(), ephemeral=True, **kwargs)
+        await self._ephemeral(interaction, work)
 
     @discord.ui.button(label="🧭 เมนูเพิ่มเติม", style=discord.ButtonStyle.secondary, custom_id="nova:panel:more", row=1)
     async def btn_more(self, interaction: discord.Interaction, button: discord.ui.Button):
