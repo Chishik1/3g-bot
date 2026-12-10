@@ -373,8 +373,9 @@ async def find_duplicate_active_card(card_name: str):
     lists = await get_lists()
     done_ids = {v for k, v in lists.items() if "เสร็จ" in k}
     cards = await get_all_cards()
+    wanted = strip_date_prefix(card_name)
     return next((c for c in cards
-                 if c["idList"] not in done_ids and c["name"] == card_name), None)
+                 if c["idList"] not in done_ids and strip_date_prefix(c["name"]) == wanted), None)
 
 # ── rate limit สำหรับคนนอกทีม: สร้างได้ไม่เกิน 5 งาน/ชั่วโมง ──────
 CARD_RATE_LIMIT = 5
@@ -639,6 +640,11 @@ async def post_daily_summary(cid: int, names: list, now: datetime, title_prefix:
     await channel.send(embed=embed, view=StatusView())
 
 # ── background: daily notify (ใช้ last_sent กันยิงซ้ำ) ───────────
+NO_SUMMARY_WEEKDAYS = {6}  # วันอาทิตย์ไม่ส่งสรุปประจำวัน (ห้องกลางและ DM) — เหลือเฉพาะแจ้งเตือนงานใกล้เดดไลน์
+
+def daily_summary_allowed(now: datetime) -> bool:
+    return now.weekday() not in NO_SUMMARY_WEEKDAYS
+
 async def daily_notify():
     await client.wait_until_ready()
     last_sent: set = set()
@@ -646,6 +652,9 @@ async def daily_notify():
         now = datetime.now(TZ)
         today = now.date()
         last_sent = {k for k in last_sent if k[0] == today}  # ล้าง key เก่า
+        if not daily_summary_allowed(now):
+            await asyncio.sleep(30)
+            continue
         for h, mn in NOTIFY_TIMES:
             key = (today, h, mn)
             if now.hour == h and now.minute == mn and key not in last_sent:
@@ -783,7 +792,7 @@ def build_created_embed(ctx: dict, cat_icon: str, due_display, created: list, du
         meta.append(f"⏰ <t:{ts}:f> (<t:{ts}:R>)")
     elif due_display:
         meta.append(f"⏰ {due_display}")
-    lines = [f"📋 **[{ctx.get('category', '')}] {ctx['task']}**", " • ".join(meta)]
+    lines = [f"📋 **{new_card_name(ctx) if ctx.get('date') else '[' + ctx.get('category', '') + '] ' + ctx['task']}**", " • ".join(meta)]
     if multi:
         lines.append("📂 การ์ดแยกตามทีม: " + " · ".join(f"{AVATARS.get(o, '')} {o}" for o, _, _ in created))
     if ctx.get("note"):
@@ -872,7 +881,7 @@ class CustomTimeModal(discord.ui.Modal, title="⏰ กรอกเวลาเ�
                 await interaction.followup.send(f"❌ ไม่พบลิสต์ของ {ctx['member']} ในบอร์ด", ephemeral=True)
                 return
             cat_icon = category_icon(ctx.get("category", ""))
-            card_name = f"[{ctx.get('category','')}] {ctx['task']}"
+            card_name = new_card_name(ctx)
             dup = await find_duplicate_active_card(card_name)
             if dup:
                 await interaction.edit_original_response(
@@ -951,7 +960,7 @@ class TimeSelectView(discord.ui.View):
                 return
 
             cat_icon = category_icon(ctx.get("category", ""))
-            card_name = f"[{ctx.get('category','')}] {ctx['task']}"
+            card_name = new_card_name(ctx)
 
             dup = await find_duplicate_active_card(card_name)
             if dup:
@@ -1831,6 +1840,13 @@ async def search_command(interaction: discord.Interaction, คำค้น: str)
 # ══════════════════════════════════════════════════════════════════
 
 # ── Edit modals ──────────────────────────────────────────────────
+def _due_update_payload(due_iso: str, due_dt: datetime, card_name: str) -> dict:
+    payload = {"due": due_iso}
+    renamed = refresh_date_prefix(card_name, due_dt)
+    if renamed != card_name:
+        payload["name"] = renamed
+    return payload
+
 class EditNameModal(discord.ui.Modal, title="✏️ แก้ชื่องาน"):
     ชื่อใหม่ = discord.ui.TextInput(label="ชื่องานใหม่", required=True, max_length=200)
 
@@ -1841,15 +1857,19 @@ class EditNameModal(discord.ui.Modal, title="✏️ แก้ชื่องา�
         self.ชื่อใหม่.default = card_name
 
     async def on_submit(self, interaction: discord.Interaction):
+        new_name = self.ชื่อใหม่.value.strip()
+        old_prefix = DATE_PREFIX_RE.match(self.card_name or "")
+        if old_prefix and not DATE_PREFIX_RE.match(new_name):  # วันที่นำหน้าต้องอยู่เสมอ
+            new_name = old_prefix.group(0) + new_name
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, partial(
             _request_with_retry, "PUT", f"{TRELLO_BASE}/cards/{self.card_id}",
             **{"params": {"key": TRELLO_API_KEY, "token": TRELLO_TOKEN},
-               "json": {"name": self.ชื่อใหม่.value}}
+               "json": {"name": new_name}}
         ))
         invalidate_cache()
         await interaction.response.edit_message(
-            content=f"✅ แก้ชื่อแล้ว!\n~~{self.card_name}~~ → **{self.ชื่อใหม่.value}**",
+            content=f"✅ แก้ชื่อแล้ว!\n~~{self.card_name}~~ → **{new_name}**",
             view=None
         )
 
@@ -1927,7 +1947,7 @@ class EditCustomTimeModal(discord.ui.Modal, title="⏰ กรอกเวลา�
             await loop.run_in_executor(None, partial(
                 _request_with_retry, "PUT", f"{TRELLO_BASE}/cards/{self.ctx['card_id']}",
                 **{"params": {"key": TRELLO_API_KEY, "token": TRELLO_TOKEN},
-                   "json": {"due": due_iso}}
+                   "json": _due_update_payload(due_iso, local_dt, self.ctx["card_name"])}
             ))
             invalidate_cache()
             await interaction.response.edit_message(
@@ -1974,7 +1994,7 @@ class EditTimeSelectView(discord.ui.View):
             await loop.run_in_executor(None, partial(
                 _request_with_retry, "PUT", f"{TRELLO_BASE}/cards/{self.ctx['card_id']}",
                 **{"params": {"key": TRELLO_API_KEY, "token": TRELLO_TOKEN},
-                   "json": {"due": due_iso}}
+                   "json": _due_update_payload(due_iso, local_dt, self.ctx["card_name"])}
             ))
             invalidate_cache()
             await interaction.followup.edit_message(
@@ -2213,10 +2233,25 @@ def _member_of_list(list_name):
 THAI_MONTH_SHORT = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.",
                     "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."]
 _CATEGORY_RE = re.compile(r"^\[(.+?)\]\s*(.*)$", re.S)
+DATE_PREFIX_RE = re.compile(r"^\d{1,2}/\d{1,2}(?:/\d{2,4})?\s+")
+
+def strip_date_prefix(name: str) -> str:
+    """ตัดวันที่นำหน้าชื่อการ์ด (เช่น '11/12 ') ออก"""
+    return DATE_PREFIX_RE.sub("", name or "", count=1)
+
+def new_card_name(ctx: dict) -> str:
+    """ชื่อการ์ดใหม่: วันกำหนดส่งนำหน้าเสมอ → '11/12 [หัวข้อ] ชื่องาน'"""
+    d, m, _y = ctx["date"]
+    return f"{d}/{m} [{ctx.get('category', '')}] {ctx['task']}"
+
+def refresh_date_prefix(name: str, due_dt: datetime) -> str:
+    """เมื่อเปลี่ยนวันกำหนดส่ง: ถ้าชื่อมีวันนำหน้าอยู่แล้ว ให้เปลี่ยนตาม (การ์ดเก่าที่ไม่มีวันนำหน้าไม่แตะ)"""
+    return f"{due_dt.day}/{due_dt.month} {strip_date_prefix(name)}" if DATE_PREFIX_RE.match(name or "") else name
 
 def split_category(name: str):
-    m = _CATEGORY_RE.match(name or "")
-    return (m.group(1), m.group(2)) if m else ("", name or "")
+    name = strip_date_prefix(name)
+    m = _CATEGORY_RE.match(name)
+    return (m.group(1), m.group(2)) if m else ("", name)
 
 def split_desc(desc: str):
     """แยกหมายเหตุออกจากบรรทัด 'สั่งโดย: <@id>' ที่บอทต่อท้ายไว้"""
