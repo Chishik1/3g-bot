@@ -653,6 +653,37 @@ def build_created_embed(ctx: dict, cat_icon: str, due_display, created: list):
                                              url=card["url"], style=discord.ButtonStyle.link))
     return embed, link_view
 
+# ── วันครบกำหนด: บังคับตั้งตอนสร้างงาน ─────────────────────────────
+def parse_custom_date(text: str) -> tuple:
+    """อ่านวันที่ที่ผู้ใช้กรอก (15/6 หรือ 15/6/2569) คืน (d, m, y ค.ศ.) — ไม่ถูกต้อง/ผ่านมาแล้วโยน ValueError"""
+    try:
+        parts = text.strip().split("/")
+        d, m = int(parts[0]), int(parts[1])
+        has_year = len(parts) >= 3
+        y = int(parts[2]) - 543 if has_year else datetime.now(TZ).year
+        picked = datetime(y, m, d).date()
+        if not has_year and picked < datetime.now(TZ).date():  # ไม่ระบุปี และวันนี้ผ่านมาแล้ว = หมายถึงปีหน้า
+            y += 1
+            picked = datetime(y, m, d).date()
+    except Exception:
+        raise ValueError("กรุณากรอกวันที่ให้ถูกต้อง เช่น 15/6 หรือ 15/6/2569")
+    if picked < datetime.now(TZ).date():
+        raise ValueError("วันที่นี้ผ่านมาแล้ว กรุณาเลือกวันที่วันนี้หรือหลังจากนี้")
+    return d, m, y
+
+def build_due(ctx: dict, time_str: str) -> tuple:
+    """คืน (due_iso, due_display) จากวันใน ctx + เวลา ('ทั้งวัน' = 23:59) — ไม่มีวัน/เวลาผ่านไปแล้วโยน ValueError"""
+    if not ctx.get("date"):
+        raise ValueError("ยังไม่ได้เลือกวันครบกำหนด")
+    d, m, y = ctx["date"]
+    all_day = time_str == "ทั้งวัน"
+    h, mn = (23, 59) if all_day else map(int, time_str.split(":"))
+    local_dt = TZ.localize(datetime(y, m, d, h, mn))
+    if local_dt < datetime.now(TZ):
+        raise ValueError("เวลานี้ผ่านไปแล้ว กรุณาเลือกเวลาที่ยังมาไม่ถึง")
+    due_iso = local_dt.astimezone(pytz.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    return due_iso, (f"{d}/{m}/{y+543}" if all_day else f"{d}/{m}/{y+543} {time_str} น.")
+
 # ── Custom modals ────────────────────────────────────────────────
 class CustomTimeModal(discord.ui.Modal, title="⏰ กรอกเวลาเอง"):
     เวลา = discord.ui.TextInput(
@@ -676,6 +707,11 @@ class CustomTimeModal(discord.ui.Modal, title="⏰ กรอกเวลาเ�
                 "❌ กรุณากรอกเวลาให้ถูกต้อง เช่น 13:30 หรือ 21.25", ephemeral=True
             )
             return
+        try:
+            due_iso, due_display = build_due(self.ctx, time_str)
+        except ValueError as e:
+            await interaction.response.send_message(f"❌ {e}", ephemeral=True)
+            return
         await interaction.response.edit_message(
             content=f"**กำลังสร้าง card...** ⏳\n📅 เวลา: **{time_str} น.**",
             view=None
@@ -686,14 +722,6 @@ class CustomTimeModal(discord.ui.Modal, title="⏰ กรอกเวลาเ�
             if ctx["member"] not in lists:
                 await interaction.followup.send(f"❌ ไม่พบลิสต์ของ {ctx['member']} ในบอร์ด", ephemeral=True)
                 return
-            due_iso = None
-            due_display = None
-            if ctx.get("date"):
-                d, m, y = ctx["date"]
-                h2, mn2 = map(int, time_str.split(":"))
-                local_dt = TZ.localize(datetime(y, m, d, h2, mn2))
-                due_iso = local_dt.astimezone(pytz.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-                due_display = f"{d}/{m}/{y+543} {time_str} น."
             cat_icon = next((ic for ic, nm in CATEGORIES if nm == ctx.get("category", "")), "📌")
             card_name = f"[{ctx.get('category','')}] {ctx['task']}"
             dup = await find_duplicate_active_card(card_name)
@@ -720,23 +748,19 @@ class CustomDateModal(discord.ui.Modal, title="📅 กรอกวันที�
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            parts = self.วันที่.value.strip().split("/")
-            d, m = int(parts[0]), int(parts[1])
-            y = int(parts[2]) - 543 if len(parts) >= 3 else datetime.now(TZ).year
+            d, m, y = parse_custom_date(self.วันที่.value)
             self.ctx["date"] = (d, m, y)
             view = TimeSelectView(ctx=self.ctx)
             await interaction.response.edit_message(
                 content=f"**ขั้นตอน 5/5** — เลือกเวลากำหนดส่ง\n📅 วัน: **{d}/{m}/{y+543}**",
                 view=view
             )
-        except Exception:
-            await interaction.response.send_message(
-                "❌ กรุณากรอกวันที่ให้ถูกต้อง เช่น 15/6 หรือ 15/6/2569", ephemeral=True
-            )
+        except ValueError as e:
+            await interaction.response.send_message(f"❌ {e}", ephemeral=True)
 
 # ── Step 4: เลือกเวลา ────────────────────────────────────────────
 class TimeSelectView(discord.ui.View):
-    TIMES = ["9:00", "10:00", "12:00", "15:00", "18:00", "ไม่ระบุ"]
+    TIMES = ["9:00", "10:00", "12:00", "15:00", "18:00", "ทั้งวัน"]
 
     def __init__(self, ctx: dict):
         super().__init__(timeout=600)
@@ -753,7 +777,7 @@ class TimeSelectView(discord.ui.View):
     def _make_btn(self, label):
         btn = discord.ui.Button(
             label=label,
-            style=discord.ButtonStyle.secondary if label != "ไม่ระบุ" else discord.ButtonStyle.danger
+            style=discord.ButtonStyle.secondary if label != "ทั้งวัน" else discord.ButtonStyle.primary
         )
         async def cb(interaction: discord.Interaction, _label=label):
             await self._submit(interaction, _label)
@@ -764,6 +788,11 @@ class TimeSelectView(discord.ui.View):
         pass  # หมดเวลาเฉยๆ ไม่ต้องทำอะไร
 
     async def _submit(self, interaction: discord.Interaction, time_str: str):
+        try:
+            due_iso, due_display = build_due(self.ctx, time_str)
+        except ValueError as e:  # เลือกเวลาที่ผ่านไปแล้ว: ให้เลือกใหม่ต่อได้ (ไม่ปิดเมนู)
+            await interaction.response.send_message(f"❌ {e}", ephemeral=True)
+            return
         await interaction.response.defer()
         ctx = self.ctx
         try:
@@ -771,23 +800,6 @@ class TimeSelectView(discord.ui.View):
             if ctx["member"] not in lists:
                 await interaction.followup.send(f"❌ ไม่พบลิสต์ของ {ctx['member']} ในบอร์ด")
                 return
-
-            due_iso = None
-            due_display = None
-            if ctx.get("date") and time_str != "ไม่ระบุ":
-                try:
-                    d, m, y = ctx["date"]
-                    h, mn = map(int, time_str.split(":"))
-                    local_dt = TZ.localize(datetime(y, m, d, h, mn))
-                    due_iso = local_dt.astimezone(pytz.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-                    due_display = f"{d}/{m}/{y+543} {time_str} น."
-                except Exception:
-                    pass
-            elif ctx.get("date") and time_str == "ไม่ระบุ":
-                d, m, y = ctx["date"]
-                local_dt = TZ.localize(datetime(y, m, d, 23, 59))
-                due_iso = local_dt.astimezone(pytz.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-                due_display = f"{d}/{m}/{y+543}"
 
             cat_icon = next((ic for ic, nm in CATEGORIES if nm == ctx.get("category", "")), "📌")
             card_name = f"[{ctx.get('category','')}] {ctx['task']}"
@@ -813,8 +825,8 @@ class DateSelectView(discord.ui.View):
         super().__init__(timeout=600)
         self.ctx = ctx
         now = datetime.now(TZ)
-        labels = ["วันนี้", "พรุ่งนี้", "+2 วัน", "+3 วัน", "+7 วัน", "ไม่ระบุ"]
-        deltas = [0, 1, 2, 3, 7, None]
+        labels = ["วันนี้", "พรุ่งนี้", "+2 วัน", "+3 วัน", "+7 วัน"]
+        deltas = [0, 1, 2, 3, 7]
         for label, delta in zip(labels, deltas):
             btn = discord.ui.Button(
                 label=label,
@@ -868,7 +880,7 @@ class CardDetailModal(discord.ui.Modal, title="✏️ รายละเอี�
         self.ctx["note"] = self.หมายเหตุ.value.strip()
         view = DateSelectView(ctx=self.ctx)
         await interaction.response.edit_message(
-            content=f"**ขั้นตอน 4/5** — เลือกวันกำหนดส่ง\n📋 งาน: **{self.งาน.value}**",
+            content=f"**ขั้นตอน 4/5** — เลือกวันกำหนดส่ง (จำเป็นต้องระบุ)\n📋 งาน: **{self.งาน.value}**",
             view=view
         )
 
@@ -1233,9 +1245,12 @@ class MyWorkDoneSelect(discord.ui.Select):
 
 class MyWorkView(discord.ui.View):
     """/mywork ส่วนตัว: แสดงทีละหน้า (25 งาน) เลือกกดเสร็จได้หลายงาน และเปิดหน้าอื่นได้"""
-    def __init__(self, member: str, cards: list):
+    def __init__(self, member: str, cards: list, title: str = None, empty_text: str = None, show_age: bool = False):
         super().__init__(timeout=600)
         self.member, self.cards, self.page = member, cards, 0
+        self.title = title or f"{AVATARS.get(member, '')} งานของ {member} ที่ยังค้างอยู่"
+        self.empty_text = empty_text or "ไม่มีงานค้างเลย ดีเยี่ยม 🎉"
+        self.show_age = show_age
         self._rebuild()
 
     @property
@@ -1264,9 +1279,9 @@ class MyWorkView(discord.ui.View):
         return self if self.cards else None
 
     def build_embed(self) -> discord.Embed:
-        embed = discord.Embed(title=f"{AVATARS.get(self.member, '')} งานของ {self.member} ที่ยังค้างอยู่", color=0x7F77DD)
+        embed = discord.Embed(title=self.title, color=0x7F77DD)
         if not self.cards:
-            embed.description = "ไม่มีงานค้างเลย ดีเยี่ยม 🎉"
+            embed.description = self.empty_text
             return embed
         now = datetime.now(TZ)
         lines = []
@@ -1280,7 +1295,10 @@ class MyWorkView(discord.ui.View):
                     pass
             status = "🔄" if "กำลังทำ" in c["list_name"] else "📋"
             name = c["name"] if len(c["name"]) <= 120 else c["name"][:119] + "…"
-            lines.append(f"{status} {name}{due}")
+            age = ""
+            if self.show_age and (days := card_idle_days(c, now)) is not None:
+                age = f" · เงียบมา {days} วัน"
+            lines.append(f"{status} {name}{due}{age}")
         embed.description = "\n".join(f"• {l}" for l in lines)[:4000]
         if self.pages > 1:
             a = self.page * QUICKDONE_MAX
@@ -1606,17 +1624,15 @@ class EditCustomDateModal(discord.ui.Modal, title="📅 กรอกวันท
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            parts = self.วันที่.value.strip().split("/")
-            d, m = int(parts[0]), int(parts[1])
-            y = int(parts[2]) - 543 if len(parts) >= 3 else datetime.now(TZ).year
+            d, m, y = parse_custom_date(self.วันที่.value)
             self.ctx["date"] = (d, m, y)
             view = EditTimeSelectView(ctx=self.ctx)
             await interaction.response.edit_message(
                 content=f"**{self.ctx['card_name']}**\nเลือกเวลาใหม่\n📅 วัน: **{d}/{m}/{y+543}**",
                 view=view
             )
-        except Exception:
-            await interaction.response.send_message("❌ รูปแบบวันไม่ถูกต้อง เช่น 15/6", ephemeral=True)
+        except ValueError as e:
+            await interaction.response.send_message(f"❌ {e}", ephemeral=True)
 
 class EditCustomTimeModal(discord.ui.Modal, title="⏰ กรอกเวลาใหม่"):
     เวลา = discord.ui.TextInput(
@@ -1713,8 +1729,8 @@ class EditDateSelectView(discord.ui.View):
         super().__init__(timeout=600)
         self.ctx = ctx
         now = datetime.now(TZ)
-        labels = ["วันนี้", "พรุ่งนี้", "+2 วัน", "+3 วัน", "+7 วัน", "ลบกำหนดส่ง"]
-        deltas = [0, 1, 2, 3, 7, None]
+        labels = ["วันนี้", "พรุ่งนี้", "+2 วัน", "+3 วัน", "+7 วัน"]
+        deltas = [0, 1, 2, 3, 7]
         for label, delta in zip(labels, deltas):
             btn = discord.ui.Button(
                 label=label,
@@ -1740,19 +1756,6 @@ class EditDateSelectView(discord.ui.View):
         pass
 
     async def _pick(self, interaction: discord.Interaction, label: str, date_val):
-        if date_val is None:
-            # ลบกำหนดส่ง
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, partial(
-                _request_with_retry, "PUT", f"{TRELLO_BASE}/cards/{self.ctx['card_id']}",
-                **{"params": {"key": TRELLO_API_KEY, "token": TRELLO_TOKEN},
-                   "json": {"due": None}}
-            ))
-            invalidate_cache()
-            await interaction.response.edit_message(
-                content=f"✅ ลบกำหนดส่งของ **{self.ctx['card_name']}** แล้ว", view=None
-            )
-            return
         self.ctx["date"] = date_val
         view = EditTimeSelectView(ctx=self.ctx)
         suffix = f" ({date_val[0]}/{date_val[1]})"
@@ -2467,6 +2470,95 @@ async def post_weekly_digest(channel, names: list = None):
     embed.set_image(url=f"attachment://{file.filename}")
     await channel.send(embed=embed, file=file)
 
+# ══════════════════════════════════════════════════════════════════
+# งานค้างนาน — การ์ดที่ไม่มีความเคลื่อนไหวเกิน STALE_DAYS วัน
+# ══════════════════════════════════════════════════════════════════
+STALE_DAYS = 14
+STALE_REPORT_WEEKDAY, STALE_REPORT_HOUR, STALE_REPORT_MINUTE = 0, 9, 30  # จันทร์ 09:30 น.
+
+def card_idle_days(card: dict, now: datetime):
+    """กี่วันแล้วที่การ์ดไม่มีความเคลื่อนไหว (ย้าย/คอมเมนต์/แก้ไข) — None ถ้าไม่มีข้อมูล"""
+    raw = card.get("dateLastActivity")
+    if not raw:
+        return None
+    try:
+        return (now - datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(TZ)).days
+    except Exception:
+        return None
+
+async def fetch_scope_cards(member: str) -> list:
+    """งานของคนนั้น + งานในลิสต์กลางของทีมเดียวกัน (ไม่ซ้ำ)"""
+    cards = await fetch_member_cards(member)
+    for shared_name, sp in PEOPLE.items():
+        if sp["id"] is None and shared_name != member and sp["team"] == PEOPLE[member]["team"]:
+            cards += await fetch_member_cards(shared_name)
+    seen = set()
+    return [c for c in cards if not (c["id"] in seen or seen.add(c["id"]))]
+
+def filter_stale(cards: list, now: datetime) -> list:
+    """เฉพาะงานที่เงียบเกิน STALE_DAYS วัน เรียงจากเงียบนานสุด"""
+    out = [(d, c) for c in cards if (d := card_idle_days(c, now)) is not None and d >= STALE_DAYS]
+    return [c for _d, c in sorted(out, key=lambda t: -t[0])]
+
+async def send_stale_reports(now: datetime, only: list = None):
+    """DM รายงานงานค้างนานให้เจ้าของงานแต่ละคน (เฉพาะคนที่มีงานเข้าข่าย) พร้อมเมนูกดเสร็จหลายงาน"""
+    for member, uid in MEMBER_DISCORD_IDS.items():
+        if only is not None and member not in only:
+            continue
+        try:
+            stale = filter_stale(await fetch_scope_cards(member), now)
+            if not stale:
+                continue
+            shown = stale[:QUICKDONE_MAX]
+            lines = []
+            for c in shown:
+                name = c["name"] if len(c["name"]) <= 100 else c["name"][:99] + "…"
+                lines.append(f"• {name} *(เงียบมา {card_idle_days(c, now)} วัน)*")
+            embed = discord.Embed(
+                title=f"🧹 งานที่ไม่มีความเคลื่อนไหวเกิน {STALE_DAYS} วัน ({len(stale)} งาน)",
+                description=("งานเหล่านี้เสร็จไปแล้วหรือยังทำอยู่ครับ? งานที่เสร็จแล้วเลือกจากเมนูด้านล่างได้เลย (เลือกหลายงานพร้อมกันได้) "
+                             "ส่วนงานที่ยังทำอยู่ ให้เข้าไปคอมเมนต์หรือแก้ไขการ์ดสักครั้ง งานจะไม่ถูกนับว่าค้าง\n\n"
+                             + "\n".join(lines))[:4000],
+                color=0xE67E22, timestamp=now
+            )
+            if len(stale) > len(shown):
+                embed.set_footer(text=f"แสดง {len(shown)} จาก {len(stale)} งาน — ดูทั้งหมดและกดเสร็จเพิ่มด้วย /stale")
+            user = client.get_user(uid) or await client.fetch_user(uid)
+            await user.send(embed=embed, view=QuickDoneView(shown, persistent=True))
+            print(f"✓ ส่งรายงานงานค้างนานให้ {member} ({len(stale)} งาน)")
+        except Exception as e:
+            print(f"stale report error ({member}): {e}")
+
+async def stale_report_loop():
+    await client.wait_until_ready()
+    last_sent_date = None
+    while not client.is_closed():
+        now = datetime.now(TZ)
+        if (now.weekday() == STALE_REPORT_WEEKDAY and now.hour == STALE_REPORT_HOUR
+                and STALE_REPORT_MINUTE <= now.minute < STALE_REPORT_MINUTE + 10  # ไม่ส่งซ้ำถ้ารีสตาร์ตสายในวันนั้น
+                and last_sent_date != now.date()):
+            last_sent_date = now.date()
+            await send_stale_reports(now)
+        await asyncio.sleep(60)
+
+@tree.command(name="stale", description="ดูงานที่ไม่มีความเคลื่อนไหวนาน พร้อมกดเสร็จหลายงานได้")
+@app_commands.describe(ชื่อ="เลือกชื่อ (เว้นว่างไว้ = ดูของตัวเองอัตโนมัติ)")
+@app_commands.choices(ชื่อ=MEMBER_CHOICES)
+async def stale_command(interaction: discord.Interaction, ชื่อ: app_commands.Choice[str] = None):
+    await interaction.response.defer(ephemeral=True)
+    member = ชื่อ.value if ชื่อ is not None else DISCORD_ID_TO_MEMBER.get(interaction.user.id)
+    if member is None:
+        await interaction.followup.send("❌ ไม่พบข้อมูลผู้ใช้ กรุณาระบุพารามิเตอร์ 'ชื่อ' ด้วยตนเอง", ephemeral=True)
+        return
+    try:
+        cards = filter_stale(await fetch_scope_cards(member), datetime.now(TZ))
+        view = MyWorkView(member, cards, title=f"🧹 งานเงียบเกิน {STALE_DAYS} วัน — {AVATARS.get(member, '')} {member}",
+                          empty_text=f"ไม่มีงานค้างนานเกิน {STALE_DAYS} วันเลย ดีเยี่ยม 🎉", show_age=True)
+        kwargs = {"view": view} if view.cards else {}
+        await interaction.followup.send(embed=view.build_embed(), ephemeral=True, **kwargs)
+    except Exception as e:
+        await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
+
 async def weekly_calendar_digest():
     await client.wait_until_ready()
     last_sent_date = None
@@ -2648,6 +2740,7 @@ async def on_ready():
     client.loop.create_task(deadline_alert())
     client.loop.create_task(review_escalation())
     client.loop.create_task(weekly_calendar_digest())
+    client.loop.create_task(stale_report_loop())
     print("🚨 เปิดระบบแจ้งเตือน deadline ล่วงหน้า 24 ชั่วโมงแล้ว")
     print("☀️ เปิดระบบ DM สรุปงานส่วนตัว 10:00 / 12:30 / 18:00 น. แล้ว")
     print("🖼️ เปิดระบบแจ้งเตือนตรวจสอบรูปแล้ว")
