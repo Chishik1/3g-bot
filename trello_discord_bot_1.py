@@ -1327,7 +1327,8 @@ async def mywork_command(interaction: discord.Interaction, ชื่อ: app_com
     try:
         cards = sort_by_due(await fetch_member_cards(member))
         view = MyWorkView(member, cards)
-        await interaction.followup.send(embed=view.build_embed(), view=view.view_or_none(), ephemeral=True)
+        kwargs = {"view": view} if view.cards else {}  # followup.send รับ view=None ไม่ได้
+        await interaction.followup.send(embed=view.build_embed(), ephemeral=True, **kwargs)
     except Exception as e:
         await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
 
