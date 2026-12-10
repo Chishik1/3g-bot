@@ -486,9 +486,30 @@ class DeadlineDoneView(discord.ui.View):
         self.add_item(DoneCardButton(card_id))
 
 # ── background: deadline alert (เช็คทุก 5 นาที) ──────────────────
+async def alerted_cards_from_history(hours: int = 26) -> set:
+    """อ่านข้อความแจ้งเตือนเดดไลน์ที่บอทส่งไปแล้วในห้องกลาง (ปุ่ม nova:done:<card_id>) เพื่อไม่ส่งซ้ำหลังรีสตาร์ต/deploy
+    (ค่า alerted อยู่ในหน่วยความจำ จึงหายทุกครั้งที่รีสตาร์ต)"""
+    found = set()
+    since = datetime.now(TZ) - timedelta(hours=hours)
+    for _gid, cid, _names in notify_targets():
+        try:
+            channel = client.get_channel(cid) or await client.fetch_channel(cid)
+            async for msg in channel.history(limit=300, after=since):
+                if msg.author.id != client.user.id:
+                    continue
+                for row in msg.components:
+                    for comp in getattr(row, "children", []):
+                        custom_id = getattr(comp, "custom_id", None) or ""
+                        if custom_id.startswith("nova:done:"):
+                            found.add(custom_id.split(":")[-1])
+        except Exception as e:
+            print(f"alerted history error (channel {cid}): {e}")
+    return found
+
 async def deadline_alert():
     await client.wait_until_ready()
-    alerted = set()
+    alerted = await alerted_cards_from_history()
+    print(f"🔁 โหลดรายการที่แจ้งเตือนไปแล้วจากประวัติห้อง: {len(alerted)} งาน")
     while not client.is_closed():
         try:
             now = datetime.now(TZ)
@@ -2652,7 +2673,8 @@ async def weekly_calendar_digest():
     last_sent_date = None
     while not client.is_closed():
         now = datetime.now(TZ)
-        if now.weekday() == 0 and now.hour == WEEKLY_DIGEST_HOUR and last_sent_date != now.date():
+        if (now.weekday() == 0 and now.hour == WEEKLY_DIGEST_HOUR and now.minute < 10
+                and last_sent_date != now.date()):  # ช่วงสั้นๆ กันส่งซ้ำเมื่อรีสตาร์ตสายในชั่วโมงนั้น
             last_sent_date = now.date()
             for _gid, cid, names in notify_targets():
                 try:
