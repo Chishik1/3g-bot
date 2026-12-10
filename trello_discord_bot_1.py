@@ -197,6 +197,30 @@ def add_cancel_button(view: discord.ui.View):
 def trello_link_button(url: str) -> discord.ui.Button:
     return discord.ui.Button(label="🔗 เปิดใน Trello", url=url, style=discord.ButtonStyle.link)
 
+# ── สไตล์ข้อความรวมของ NOVA ───────────────────────────────────────
+# สี: เขียว=สำเร็จ แดง=เตือนด่วน ส้ม=สรุป/ติดตาม ม่วง=ข้อมูลทั่วไป
+C_OK, C_ALERT, C_WARN, C_INFO = 0x2ECC71, 0xE24B4A, 0xE67E22, 0x7F77DD
+
+def due_dt_of(card: dict):
+    """เวลากำหนดส่งของการ์ด (เขตเวลาไทย) — None ถ้าไม่มี"""
+    if not card.get("due"):
+        return None
+    try:
+        return datetime.fromisoformat(card["due"].replace("Z", "+00:00")).astimezone(TZ)
+    except Exception:
+        return None
+
+def iso_to_ts(due_iso: str) -> int:
+    return int(pytz.utc.localize(datetime.strptime(due_iso, "%Y-%m-%dT%H:%M:%S.000Z")).timestamp())
+
+def task_line(icon: str, name: str, when: str = None, owner: str = None, extra: str = "") -> str:
+    """บรรทัดงานรูปแบบเดียวกันทุกที่: `ไอคอน เวลา • เจ้าของ • ชื่องาน`"""
+    parts = [p for p in (when, owner) if p] + [name]
+    return f"{icon} " + " • ".join(parts) + extra
+
+def rel_time(dt: datetime) -> str:
+    return f"<t:{int(dt.timestamp())}:R>"  # Discord แสดงเป็น "ใน 7 ชั่วโมง" / "3 วันที่แล้ว" และอัปเดตเอง
+
 def sort_by_due(cards: list) -> list:
     return sorted(cards, key=lambda c: c.get("due") or "9999")
 
@@ -263,14 +287,11 @@ async def notify_requesters(items: list, completer):
     for uid, its in by_uid.items():
         try:
             user = client.get_user(uid) or await client.fetch_user(uid)
-            if len(its) == 1:
-                title = "✅ งานที่คุณสั่งเสร็จครบทุกทีมแล้ว" if its[0]["left"] == [] else "✅ งานที่คุณสั่งเสร็จเรียบร้อยแล้ว"
-                desc = its[0]["name"]
-            else:
-                title = f"✅ งานที่คุณสั่งเสร็จเรียบร้อยแล้ว {len(its)} งาน"
-                desc = "\n".join(f"• {it['name']}" for it in its)[:3900]
-            await user.send(embed=discord.Embed(title=title, description=desc,
-                                                color=0x2ECC71, timestamp=datetime.now(TZ)))
+            title = "✅ งานที่คุณสั่งเสร็จแล้ว" + (f" ({len(its)} งาน)" if len(its) > 1 else "")
+            desc = "\n".join(task_line("✅", it["name"], extra=" — 🔗 ครบทุกทีมแล้ว" if it["left"] == [] else "") for it in its)[:3900]
+            embed = discord.Embed(title=title, description=desc, color=C_OK, timestamp=datetime.now(TZ))
+            embed.set_footer(text=f"ทำเสร็จโดย {completer.display_name}")
+            await user.send(embed=embed)
         except Exception as e:
             print(f"notify_requesters error ({uid}): {e}")
 
@@ -284,18 +305,16 @@ async def announce_done(items: list, user, skip_channel_id: int = None):
             if not visible:
                 continue
             def line(it):
-                where = f" ({AVATARS.get(it['owner'], '')} {it['owner']})" if it["owner"] else ""
+                who = f"{AVATARS.get(it['owner'], '')} {it['owner']}" if it["owner"] else None
                 note = ""
                 if it["left"] is not None:
                     note = f" — 🔗 เหลือ {', '.join(it['left'])}" if it["left"] else " — 🔗 ครบทุกทีมแล้ว 🎉"
-                return f"{it['name']}{where}{note}"
-            if len(visible) == 1:
-                text = f"✅ **{user.display_name}** ทำ **{line(visible[0])}** เสร็จแล้ว"
-            else:
-                body = "\n".join(f"• {line(it)}" for it in visible[:25])
-                more = f"\n…และอีก {len(visible) - 25} งาน" if len(visible) > 25 else ""
-                text = f"✅ **{user.display_name}** ทำงานเสร็จ **{len(visible)} งาน**\n{body}{more}"
-            embed = discord.Embed(description=text[:4000], color=0x2ECC71, timestamp=datetime.now(TZ))
+                return task_line("✅", it["name"], owner=who, extra=note)
+            title = "✅ งานเสร็จแล้ว" + (f" ({len(visible)} งาน)" if len(visible) > 1 else "")
+            embed = discord.Embed(title=title, description="\n".join(line(it) for it in visible[:25])[:4000]
+                                  + (f"\n…และอีก {len(visible) - 25} งาน" if len(visible) > 25 else ""),
+                                  color=C_OK, timestamp=datetime.now(TZ))
+            embed.set_footer(text=f"ทำเสร็จโดย {user.display_name}")
             try:
                 channel = client.get_channel(cid) or await client.fetch_channel(cid)
                 await channel.send(embed=embed)
@@ -394,9 +413,8 @@ def build_summary_embed(title: str, color: int, now: datetime, active: dict) -> 
         shown = sorted(overdue + soon, key=lambda e: e["due"])[:SUMMARY_MAX_PER_PERSON]
         lines, seen = [], {}
         for e in shown:
-            icon = "⚠️" if e["due"] < now else ("🔄" if e["doing"] else "⏰")
             name = e["name"] if len(e["name"]) <= 60 else e["name"][:59] + "…"
-            line = f"{icon} {name}{' 🔗' if e['cross'] else ''} *({_due_phrase(e['due'], now)})*"
+            line = task_line("⚠️" if e["due"] < now else "⏳", name, rel_time(e["due"]), extra=" 🔗" if e["cross"] else "")
             if line in seen:
                 seen[line] += 1
             else:
@@ -409,10 +427,10 @@ def build_summary_embed(title: str, color: int, now: datetime, active: dict) -> 
         tag = ""
         if overdue or soon:
             tag = " (" + " · ".join(x for x in (f"⚠️ เลย {len(overdue)}" if overdue else "",
-                                                 f"⏰ ใกล้ครบ {len(soon)}" if soon else "") if x) + ")"
+                                                 f"⏳ ใกล้ครบ {len(soon)}" if soon else "") if x) + ")"
         blocks.append((f"{AVATARS.get(member, '')} {member} — {len(entries)} งาน{tag}", lines))
-    embed.description = (f"ทั้งหมด **{total}** งาน • ⚠️ เลยกำหนด **{overdue_all}** • "
-                         f"⏰ ครบภายใน {SOON_HOURS} ชม. **{soon_all}**")
+    embed.title += f" ({total} งาน)"
+    embed.description = f"⚠️ เลยกำหนด **{overdue_all}** • ⏳ ครบภายใน {SOON_HOURS} ชม. **{soon_all}**"
     for name, lines in blocks:
         add_lines_fields(embed, name, lines)
     return embed
@@ -443,7 +461,7 @@ async def status_command(interaction: discord.Interaction):
     await interaction.response.defer()
     try:
         active = await get_active_entries(scope_names(interaction.guild_id))
-        embed = build_summary_embed("📋 งานที่ยังไม่เสร็จ", 0x7F77DD, datetime.now(TZ), active)
+        embed = build_summary_embed("📋 งานที่ยังไม่เสร็จ", C_INFO, datetime.now(TZ), active)
         await interaction.followup.send(embed=embed, view=StatusView())
     except Exception as e:
         await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}")
@@ -534,8 +552,9 @@ def build_alert_embed(items: list, now: datetime) -> discord.Embed:
         c = it["card"]
         name = c["name"] if len(c["name"]) <= 70 else c["name"][:69] + "…"
         who = f"{AVATARS.get(it['owner'], '')} {it['owner']}" if it["owner"] else "ทีม"
-        lines.append(f"⏳ <t:{int(it['due'].timestamp())}:R> • {who} • [{name}]({c['url']})")
-    embed = discord.Embed(title=f"{ALERT_TITLE} ({len(items)} งาน)", color=0xE24B4A, timestamp=now,
+        label = name.replace("[", "\\[").replace("]", "\\]")  # วงเล็บเหลี่ยมในชื่องานทำให้ลิงก์ markdown พัง
+        lines.append(task_line("⏳", f"[{label}]({c['url']})", rel_time(it["due"]), who))
+    embed = discord.Embed(title=f"{ALERT_TITLE} ({len(items)} งาน)", color=C_ALERT, timestamp=now,
                           description="\n".join(lines)[:4000])
     embed.set_footer(text="เสร็จแล้วเลือกจากเมนูด้านล่างได้เลย (เลือกหลายงานได้ ต้องกดยืนยัน)")
     return embed
@@ -607,7 +626,7 @@ async def deadline_alert():
 async def post_daily_summary(cid: int, names: list, now: datetime, title_prefix: str = ""):
     channel = client.get_channel(cid) or await client.fetch_channel(cid)
     active = await get_active_entries(names)
-    embed = build_summary_embed(f"{title_prefix}⏰ สรุปงานประจำวัน — {now.strftime('%-H:%M น.')}", 0xBA7517, now, active)
+    embed = build_summary_embed(f"{title_prefix}⏰ สรุปงานประจำวัน — {now.strftime('%-H:%M น.')}", C_WARN, now, active)
     await channel.send(embed=embed, view=StatusView())
 
 # ── background: daily notify (ใช้ last_sent กันยิงซ้ำ) ───────────
@@ -691,28 +710,46 @@ async def create_task_cards(interaction: discord.Interaction, ctx: dict, card_na
     record_card_creation(interaction.user.id)
     task_text = f"{cat_icon} {ctx.get('category','')} — {ctx['task']}"
     for owner, toks, _card in created:
-        await notify_assignment(owner, task_text, due_display, interaction=interaction, assignees=toks or None)
+        await notify_assignment(owner, task_text, due_display, interaction=interaction, assignees=toks or None, due_iso=due_iso)
     return created
 
-def build_created_embed(ctx: dict, cat_icon: str, due_display, created: list):
+class CreatedEditButton(discord.ui.Button):
+    """ปุ่มแก้ไขงานที่เพิ่งสร้าง (เฉพาะสมาชิกแผนก ใช้ขั้นตอนเดียวกับ /editcard)"""
+    def __init__(self, card: dict):
+        super().__init__(label="✏️ แก้ไข", style=discord.ButtonStyle.secondary, row=0)
+        self.card = card
+
+    async def callback(self, interaction: discord.Interaction):
+        if not is_team_member(interaction):
+            await interaction.response.send_message("❌ ใช้ได้เฉพาะสมาชิกในแผนกเท่านั้น", ephemeral=True)
+            return
+        await interaction.response.edit_message(
+            content=f"**{self.card['name']}**\nต้องการแก้ไขส่วนใด?", embed=None, view=EditOptionsView(card=self.card))
+
+def build_created_embed(ctx: dict, cat_icon: str, due_display, created: list, due_iso: str = None, can_edit: bool = False):
     multi = len(created) > 1
-    embed = discord.Embed(title="✅ สร้างงานใน Trello เรียบร้อยแล้ว", color=0x0052cc)
-    embed.add_field(name="การ์ดอยู่ในลิสต์" if multi else "สมาชิก",
-                    value=", ".join(f"{AVATARS.get(o,'')} {o}" for o, _, _ in created), inline=True)
-    if ctx.get("assignees"):
-        embed.add_field(name="ผู้รับผิดชอบ", value=", ".join(display_assignee(x) for x in ctx["assignees"]), inline=True)
-    embed.add_field(name="หัวข้อ", value=f"{cat_icon} {ctx.get('category','')}", inline=True)
-    embed.add_field(name="งาน", value=ctx["task"], inline=False)
-    if due_display:
-        embed.add_field(name="กำหนดส่ง", value=due_display, inline=True)
-    if ctx.get("note"):
-        embed.add_field(name="หมายเหตุ", value=ctx["note"], inline=False)
+    who = (", ".join(display_assignee(x) for x in ctx["assignees"]) if ctx.get("assignees")
+           else ", ".join(f"{AVATARS.get(o, '')} {o}" for o, _, _ in created))
+    meta = [f"👤 {who}"]
+    if due_iso:
+        ts = iso_to_ts(due_iso)
+        meta.append(f"⏰ <t:{ts}:f> (<t:{ts}:R>)")
+    elif due_display:
+        meta.append(f"⏰ {due_display}")
+    lines = [f"📋 **[{ctx.get('category', '')}] {ctx['task']}**", " • ".join(meta)]
     if multi:
-        embed.set_footer(text="สร้างการ์ดแยกให้แต่ละทีม ปิดงานแยกกัน และจะแจ้งคนสั่งเมื่อเสร็จครบทุกทีม")
+        lines.append("📂 การ์ดแยกตามทีม: " + " · ".join(f"{AVATARS.get(o, '')} {o}" for o, _, _ in created))
+    if ctx.get("note"):
+        lines.append(f"📝 {ctx['note']}")
+    embed = discord.Embed(title="✅ สร้างงานเรียบร้อย", description="\n".join(lines)[:4000], color=C_OK)
+    if multi:
+        embed.set_footer(text="การ์ดแยกให้แต่ละทีม ปิดงานแยกกัน และจะแจ้งคนสั่งเมื่อเสร็จครบทุกทีม")
     link_view = discord.ui.View(timeout=600)
     for owner, _, card in created:
         link_view.add_item(discord.ui.Button(label=f"🔗 {owner}" if multi else "🔗 เปิดใน Trello",
                                              url=card["url"], style=discord.ButtonStyle.link))
+    if can_edit and not multi:
+        link_view.add_item(CreatedEditButton(created[0][2]))
     if ctx.get("member"):  # ไม่ต้องเลือกคน/หัวข้อซ้ำ ไปกรอกชื่องานต่อได้เลย
         again = {"member": ctx["member"], "category": ctx.get("category", ""), "assignees": list(ctx.get("assignees") or [])}
         link_view.add_item(RepeatChoiceButton(again, row=1, label="➕ สร้างอีกงาน (คนและหัวข้อเดิม)"))
@@ -797,7 +834,7 @@ class CustomTimeModal(discord.ui.Modal, title="⏰ กรอกเวลาเ�
                 )
                 return
             created = await create_task_cards(interaction, ctx, card_name, due_iso, due_display, cat_icon, lists)
-            embed, link_view = build_created_embed(ctx, cat_icon, due_display, created)
+            embed, link_view = build_created_embed(ctx, cat_icon, due_display, created, due_iso=due_iso, can_edit=is_team_member(interaction))
             await interaction.edit_original_response(content=None, embed=embed, view=link_view)
         except Exception as e:
             await interaction.edit_original_response(content=f"❌ เกิดข้อผิดพลาด: {e}", view=None)
@@ -879,7 +916,7 @@ class TimeSelectView(discord.ui.View):
                 return
 
             created = await create_task_cards(interaction, ctx, card_name, due_iso, due_display, cat_icon, lists)
-            embed, link_view = build_created_embed(ctx, cat_icon, due_display, created)
+            embed, link_view = build_created_embed(ctx, cat_icon, due_display, created, due_iso=due_iso, can_edit=is_team_member(interaction))
             await interaction.followup.edit_message(interaction.message.id, content=None, embed=embed, view=link_view)
         except Exception as e:
             await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}")
@@ -1322,8 +1359,7 @@ class ConfirmDoneView(discord.ui.View):
         try:
             lists = await get_lists()
             done_list = next((v for k, v in lists.items() if "เสร็จ" in k), None)
-            moved, failed = await complete_cards(self.card_ids, done_list, interaction.user,
-                                                 skip_channel_id=self.source.channel.id)
+            moved, failed = await complete_cards(self.card_ids, done_list, interaction.user)
             summary = _done_summary([c["name"] for c in moved], failed)
             await interaction.edit_original_response(content=summary, view=None)
             gone = set(self.card_ids) - {c["id"] for c in failed}
@@ -1333,8 +1369,6 @@ class ConfirmDoneView(discord.ui.View):
                 await msg.edit(view=QuickDoneView(remaining, persistent=True) if remaining else None)
             except Exception as e:
                 print(f"confirm refresh error: {e}")
-            if interaction.guild_id and moved:  # ห้องนี้ไม่ได้รับประกาศจาก announce_done จึงแจ้งตรงนี้
-                await self.source.channel.send(f"**{interaction.user.display_name}** {summary}")
         except Exception as e:
             await interaction.edit_original_response(content=f"❌ เกิดข้อผิดพลาด: {e}", view=None)
 
@@ -1433,30 +1467,27 @@ class MyWorkView(discord.ui.View):
 
     def build_embed(self) -> discord.Embed:
         spec = self.modes[self.mode]
-        embed = discord.Embed(title=spec["title"], color=0x7F77DD)
+        embed = discord.Embed(title=spec["title"], color=C_INFO)
         if not self.cards:
             embed.description = spec["empty_text"]
             return embed
+        embed.title += f" ({len(self.cards)} งาน)"
         now = datetime.now(TZ)
         lines = []
         for c in self._page_cards():
-            due = ""
-            if c.get("due"):
-                try:
-                    dd = datetime.fromisoformat(c["due"].replace("Z", "+00:00")).astimezone(TZ)
-                    due = f" *({'เลย ' if dd < now else 'ครบ '}{dd.strftime('%-d/%-m %H:%M')} น.)*"
-                except Exception:
-                    pass
-            status = "🔄" if "กำลังทำ" in c["list_name"] else "📋"
             name = c["name"] if len(c["name"]) <= 120 else c["name"][:119] + "…"
-            owner = ""
+            owner = None
             if self.show_owner and (who := _member_of_list(c["list_name"])):
-                owner = f"{AVATARS.get(who, '')} {who} · "
-            age = ""
+                owner = f"{AVATARS.get(who, '')} {who}"
+            dd = due_dt_of(c)
             if spec.get("show_age") and (days := card_idle_days(c, now)) is not None:
-                age = f" · เงียบมา {days} วัน"
-            lines.append(f"{status} {owner}{name}{due}{age}")
-        embed.description = "\n".join(f"• {l}" for l in lines)[:4000]
+                lines.append(task_line("🧹", name, f"เงียบมา {days} วัน", owner))
+            elif dd is not None:
+                icon = "⚠️" if dd < now else ("🔄" if "กำลังทำ" in c["list_name"] else "⏳")
+                lines.append(task_line(icon, name, rel_time(dd), owner))
+            else:
+                lines.append(task_line("🔄" if "กำลังทำ" in c["list_name"] else "📋", name, "ไม่มีกำหนด", owner))
+        embed.description = "\n".join(lines)[:4000]
         if self.pages > 1:
             a = self.page * QUICKDONE_MAX
             embed.set_footer(text=f"หน้า {self.page + 1}/{self.pages} • งาน {a + 1}–{a + len(lines)} จาก {len(self.cards)} (เรียงตามกำหนดส่ง)")
@@ -1590,7 +1621,7 @@ MORNING_DM_TIME = (10, 0)
 
 # ── การมอบหมายงานใหม่: DM แจ้งทันที (ลิสต์กลางอย่าง 4ก/ทีมวีดีโอ = DM ทุกคนในทีมนั้นแยกกัน) ────
 async def notify_assignment(member: str, task_text: str, due_display: str = None,
-                             interaction: discord.Interaction = None, assignees: list = None):
+                             interaction: discord.Interaction = None, assignees: list = None, due_iso: str = None):
     shared = PEOPLE.get(member)
     if assignees:  # เลือกผู้รับผิดชอบหลายคน: DM ทุกคนที่ถูกเลือก
         targets = [n for n in expand_assignees(assignees) if n in MEMBER_DISCORD_IDS]
@@ -1604,27 +1635,29 @@ async def notify_assignment(member: str, task_text: str, due_display: str = None
             continue
         try:
             user = client.get_user(uid) or await client.fetch_user(uid)
-            embed = discord.Embed(
-                title=f"📥 มีงานใหม่มอบหมายให้ {AVATARS.get(name,'')} {name}!",
-                description=task_text,
-                color=0x0052cc, timestamp=datetime.now(TZ)
-            )
-            if due_display:
-                embed.add_field(name="กำหนดส่ง", value=due_display, inline=True)
-            if assignees and (len(assignees) > 1 or assignees[0].startswith("ทีม:")):
-                embed.add_field(name="ผู้รับผิดชอบร่วม", value=", ".join(display_assignee(x) for x in assignees), inline=True)
+            lines = [f"📋 **{task_text}**"]
+            meta = []
+            if due_iso:
+                ts = iso_to_ts(due_iso)
+                meta.append(f"⏰ <t:{ts}:f> (<t:{ts}:R>)")
+            elif due_display:
+                meta.append(f"⏰ {due_display}")
             if interaction is not None:
                 creator = interaction.user
-                embed.add_field(name="สร้างโดย", value=creator.mention, inline=True)
-                roles = getattr(creator, "roles", None)
-                if roles:
-                    role_names = [r.name for r in roles if r.name != "@everyone"]
-                    if role_names:
-                        embed.add_field(name="บทบาท", value=", ".join(role_names), inline=True)
-                channel = interaction.channel
-                if channel is not None:
-                    channel_display = getattr(channel, "mention", str(channel))
-                    embed.add_field(name="ช่องที่แจ้ง", value=channel_display, inline=True)
+                by = f"👤 สั่งโดย {creator.mention}"
+                role_names = [r.name for r in (getattr(creator, "roles", None) or []) if r.name != "@everyone"]
+                if role_names:
+                    by += f" ({', '.join(role_names)})"
+                meta.insert(0, by)
+            if meta:
+                lines.append(" • ".join(meta))
+            if assignees and (len(assignees) > 1 or assignees[0].startswith("ทีม:")):
+                lines.append("👥 ร่วมกับ: " + ", ".join(display_assignee(x) for x in assignees))
+            embed = discord.Embed(title=f"📥 งานใหม่ถึงคุณ {AVATARS.get(name, '')} {name}",
+                                  description="\n".join(lines)[:4000], color=C_INFO, timestamp=datetime.now(TZ))
+            channel = getattr(interaction, "channel", None) if interaction is not None else None
+            if channel is not None:
+                embed.set_footer(text=f"แจ้งจากห้อง #{getattr(channel, 'name', channel)}")
             await user.send(embed=embed)
         except Exception as e:
             print(f"notify_assignment error ({name}): {e}")
@@ -1656,17 +1689,15 @@ async def send_personal_summaries(now: datetime, h: int, mn: int, test: bool = F
                 continue  # รอบสายไม่รบกวนคนที่ไม่มีงานค้าง
             lines, overdue_n = [], 0
             for c in cards:
-                due, overdue = "", False
-                if c.get("due"):
-                    try:
-                        dd = datetime.fromisoformat(c["due"].replace("Z", "+00:00")).astimezone(TZ)
-                        due = f" *(ครบ {dd.strftime('%-d/%-m %H:%M')} น.)*"
-                        overdue = dd < now
-                    except Exception:
-                        pass
+                dd = due_dt_of(c)
+                overdue = bool(dd and dd < now)
                 overdue_n += overdue
-                status = "⚠️" if overdue else ("🔄" if "กำลังทำ" in c["list_name"] else "📋")
-                lines.append(f"{status} {c['name']}{due}")
+                name = c["name"] if len(c["name"]) <= 100 else c["name"][:99] + "…"
+                if dd is None:
+                    lines.append(task_line("🔄" if "กำลังทำ" in c["list_name"] else "📋", name, "ไม่มีกำหนด"))
+                else:
+                    icon = "⚠️" if overdue else ("🔄" if "กำลังทำ" in c["list_name"] else "⏳")
+                    lines.append(task_line(icon, name, rel_time(dd)))
             text = "\n".join(lines)
             if len(text) > 3900:
                 text = text[:3900].rsplit("\n", 1)[0] + "\n…"
@@ -1676,7 +1707,7 @@ async def send_personal_summaries(now: datetime, h: int, mn: int, test: bool = F
                 title = "🧪 ทดสอบระบบ — " + title
             embed = discord.Embed(
                 title=title, description=text or "ไม่มีงานค้างเลย ดีเยี่ยม 🎉",
-                color=0xBA7517, timestamp=now
+                color=C_WARN, timestamp=now
             )
             foot = f"{len(cards)} งานที่ยังไม่เสร็จ"
             if overdue_n:
@@ -1716,25 +1747,27 @@ async def build_search_embed(keyword_raw: str, guild_id) -> discord.Embed:
         and _member_of_list(list_id_to_name.get(c["idList"], "")) in (None, *names)
     ]
     matches = sort_by_due(matches)
-    embed = discord.Embed(title=f"🔍 ผลค้นหา: \"{keyword_raw}\""[:250], color=0x7F77DD, timestamp=datetime.now(TZ))
+    kw = keyword_raw.strip()[:100]
     if not matches:
-        embed.description = "ไม่พบ card ที่ตรงกับคำค้นนี้"
-        return embed
+        return discord.Embed(title=f"🔍 ผลค้นหา \"{kw}\"", description="ไม่พบงานที่ตรงกับคำค้นนี้",
+                             color=C_INFO, timestamp=datetime.now(TZ))
+    embed = discord.Embed(title=f"🔍 ผลค้นหา \"{kw}\" ({len(matches)} งาน)", color=C_INFO, timestamp=datetime.now(TZ))
+    now = datetime.now(TZ)
     lines = []
     for c in matches[:25]:
         list_name = list_id_to_name.get(c["idList"], "")
-        status = "✅" if "เสร็จ" in list_name else ("🔄" if "กำลังทำ" in list_name else "📋")
-        due = ""
-        if c.get("due"):
-            try:
-                dd = datetime.fromisoformat(c["due"].replace("Z", "+00:00")).astimezone(TZ)
-                due = f" *(ครบ {dd.strftime('%-d/%-m %H:%M')} น.)*"
-            except Exception:
-                pass
-        lines.append(f"{status} **{c['name']}** — {list_name}{due}")
+        name = c["name"] if len(c["name"]) <= 100 else c["name"][:99] + "…"
+        if "เสร็จ" in list_name:
+            lines.append(task_line("✅", name, "เสร็จแล้ว"))
+            continue
+        who = _member_of_list(list_name)
+        owner = f"{AVATARS.get(who, '')} {who}" if who else list_name
+        dd = due_dt_of(c)
+        icon = "🔄" if "กำลังทำ" in list_name else ("⚠️" if dd and dd < now else "⏳" if dd else "📋")
+        lines.append(task_line(icon, name, rel_time(dd) if dd else "ไม่มีกำหนด", owner))
     embed.description = "\n".join(lines)[:4000]
     if len(matches) > 25:
-        embed.set_footer(text=f"แสดง 25 จาก {len(matches)} ผลลัพธ์ เรียงตามความเร่งด่วน")
+        embed.set_footer(text=f"แสดง 25 จาก {len(matches)} งาน เรียงตามความเร่งด่วน")
     return embed
 
 @tree.command(name="search", description="ค้นหา card จากชื่อหรือหมายเหตุ")
@@ -2412,7 +2445,7 @@ def build_day_embed(year: int, month: int, day: int, day_items: list) -> discord
     embed = discord.Embed(
         title=f"📅 วัน{dow}ที่ {day} {THAI_MONTHS[month - 1]} {year + 543}",
         description=f"{len(day_items)} งานที่ครบกำหนด" if day_items else "วันนี้ไม่มีงานที่ครบกำหนด",
-        color=0x4285F4
+        color=C_INFO
     )
     total_chars, shown = 0, 0
     for it in day_items:
@@ -2583,7 +2616,7 @@ class CalendarView(discord.ui.View):
             items = self._range_items(await get_calendar_items(self.member_filter, self.names))
             chunks = build_agenda_chunks(items)
             for n, chunk in enumerate(chunks[:5]):
-                embed = discord.Embed(description=chunk, color=0x4285F4)
+                embed = discord.Embed(description=chunk, color=C_INFO)
                 if n == 0:
                     embed.title = self._caption().replace("**", "")
                 if n == 4 and len(chunks) > 5:
@@ -2621,7 +2654,7 @@ def build_week_embed(items: list, week_start, overdue_count: int) -> discord.Emb
     embed = discord.Embed(
         title=f"🗓️ งานสัปดาห์นี้ ({week_start.day}/{week_start.month} – {week_end.day}/{week_end.month})",
         description=f"{len(items)} งานที่ครบกำหนดในสัปดาห์นี้" if items else "สัปดาห์นี้ไม่มีงานที่ครบกำหนด 🎉",
-        color=0x4285F4, timestamp=datetime.now(TZ)
+        color=C_INFO, timestamp=datetime.now(TZ)
     )
     for i in range(7):
         day = week_start + timedelta(days=i)
@@ -2695,13 +2728,13 @@ async def send_stale_reports(now: datetime, only: list = None):
             lines = []
             for c in shown:
                 name = c["name"] if len(c["name"]) <= 100 else c["name"][:99] + "…"
-                lines.append(f"• {name} *(เงียบมา {card_idle_days(c, now)} วัน)*")
+                lines.append(task_line("🧹", name, f"เงียบมา {card_idle_days(c, now)} วัน"))
             embed = discord.Embed(
                 title=f"🧹 งานที่ไม่มีความเคลื่อนไหวเกิน {STALE_DAYS} วัน ({len(stale)} งาน)",
                 description=("งานเหล่านี้เสร็จไปแล้วหรือยังทำอยู่ครับ? งานที่เสร็จแล้วเลือกจากเมนูด้านล่างได้เลย (เลือกหลายงานพร้อมกันได้) "
                              "ส่วนงานที่ยังทำอยู่ ให้เข้าไปคอมเมนต์หรือแก้ไขการ์ดสักครั้ง งานจะไม่ถูกนับว่าค้าง\n\n"
                              + "\n".join(lines))[:4000],
-                color=0xE67E22, timestamp=now
+                color=C_WARN, timestamp=now
             )
             if len(stale) > len(shown):
                 embed.set_footer(text=f"แสดง {len(shown)} จาก {len(stale)} งาน — ดูทั้งหมดและกดเสร็จเพิ่มด้วย /stale")
@@ -2783,7 +2816,7 @@ async def notify_reviewers(message: discord.Message, target_names: list = None):
             embed = discord.Embed(
                 title="🖼️ มีรูปใหม่รอตรวจสอบ",
                 description=f"โพสต์โดย {message.author.mention} ในช่อง {message.channel.mention}",
-                color=0xF5A623, timestamp=datetime.now(TZ)
+                color=C_WARN, timestamp=datetime.now(TZ)
             )
             if message.attachments:
                 embed.set_image(url=message.attachments[0].url)
@@ -2866,7 +2899,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
         embed = discord.Embed(
             title=f"ผลตรวจสอบรูปของคุณ: {'ผ่าน ✅' if overall_approved else 'ต้องแก้ไข ❌'}",
             description=voters_desc,
-            color=0x2ECC71 if overall_approved else 0xE74C3C,
+            color=C_OK if overall_approved else C_ALERT,
             timestamp=datetime.now(TZ)
         )
         await poster.send(embed=embed)
@@ -2989,7 +3022,7 @@ class HubView(discord.ui.View):
         await interaction.response.defer()
         try:
             active = await get_active_entries(scope_names(interaction.guild_id))
-            embed = build_summary_embed("📋 งานที่ยังไม่เสร็จ", 0x7F77DD, datetime.now(TZ), active)
+            embed = build_summary_embed("📋 งานที่ยังไม่เสร็จ", C_INFO, datetime.now(TZ), active)
             await interaction.edit_original_response(content=None, embed=embed, view=StatusView())
         except Exception as e:
             await self._fail(interaction, e)
@@ -3064,7 +3097,7 @@ def panel_embed() -> discord.Embed:
     return discord.Embed(
         title="🧭 NOVA — ศูนย์กลางงาน",
         description="กดปุ่มด้านล่างได้เลย ไม่ต้องพิมพ์คำสั่ง\nผลลัพธ์จะเห็นเฉพาะคนที่กดครับ",
-        color=0x7F77DD)
+        color=C_INFO)
 
 class PanelView(discord.ui.View):
     def __init__(self):
@@ -3102,7 +3135,7 @@ class PanelView(discord.ui.View):
     async def btn_overview(self, interaction: discord.Interaction, button: discord.ui.Button):
         async def work():
             active = await get_active_entries(scope_names(interaction.guild_id))
-            embed = build_summary_embed("📋 งานที่ยังไม่เสร็จ", 0x7F77DD, datetime.now(TZ), active)
+            embed = build_summary_embed("📋 งานที่ยังไม่เสร็จ", C_INFO, datetime.now(TZ), active)
             await interaction.followup.send(embed=embed, view=StatusView(), ephemeral=True)
         await self._ephemeral(interaction, work)
 
