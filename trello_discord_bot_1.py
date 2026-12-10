@@ -486,8 +486,34 @@ class DeadlineDoneView(discord.ui.View):
         self.add_item(DoneCardButton(card_id))
 
 # ── background: deadline alert (เช็คทุก 5 นาที) ──────────────────
+ALERT_TITLE = "🚨 งานใกล้ครบกำหนด"
+ALERT_CHUNK = 25  # งานต่อข้อความ (เท่ากับจำนวนตัวเลือกสูงสุดของเมนู)
+
+def card_owner_ids(card: dict, list_name: str) -> set:
+    """Discord ID ของคนที่ควรถูกแท็ก: เจ้าของลิสต์ (ลิสต์กลางทีม = ทุกคนในทีม) + ผู้รับผิดชอบที่ระบุใน desc"""
+    names = []
+    owner = _member_of_list(list_name)
+    if owner:
+        p = PEOPLE[owner]
+        names += [owner] if p["id"] else [n for n, q in PEOPLE.items() if q["id"] and q["team"] == p["team"]]
+    names += expand_assignees(parse_assignees(card.get("desc")))
+    return {MEMBER_DISCORD_IDS[n] for n in names if n in MEMBER_DISCORD_IDS}
+
+def _parse_alert_message(msg) -> set:
+    """รหัสการ์ดที่อยู่ในข้อความแจ้งเตือนของบอท: แบบเดิม (ปุ่ม nova:done:<id>) และแบบรวม (ตัวเลือกในเมนู)"""
+    found = set()
+    is_new = bool(msg.embeds) and (msg.embeds[0].title or "").startswith(ALERT_TITLE)
+    for row in msg.components:
+        for comp in getattr(row, "children", []):
+            custom_id = getattr(comp, "custom_id", None) or ""
+            if custom_id.startswith("nova:done:"):
+                found.add(custom_id.split(":")[-1])
+            elif is_new and custom_id == QUICKDONE_ID:
+                found.update(o.value for o in getattr(comp, "options", []))
+    return found
+
 async def alerted_cards_from_history(hours: int = 26) -> set:
-    """อ่านข้อความแจ้งเตือนเดดไลน์ที่บอทส่งไปแล้วในห้องกลาง (ปุ่ม nova:done:<card_id>) เพื่อไม่ส่งซ้ำหลังรีสตาร์ต/deploy
+    """อ่านข้อความแจ้งเตือนเดดไลน์ที่บอทส่งไปแล้วในห้องกลาง เพื่อไม่ส่งซ้ำหลังรีสตาร์ต/deploy
     (ค่า alerted อยู่ในหน่วยความจำ จึงหายทุกครั้งที่รีสตาร์ต)"""
     found = set()
     since = datetime.now(TZ) - timedelta(hours=hours)
@@ -495,16 +521,47 @@ async def alerted_cards_from_history(hours: int = 26) -> set:
         try:
             channel = client.get_channel(cid) or await client.fetch_channel(cid)
             async for msg in channel.history(limit=300, after=since):
-                if msg.author.id != client.user.id:
-                    continue
-                for row in msg.components:
-                    for comp in getattr(row, "children", []):
-                        custom_id = getattr(comp, "custom_id", None) or ""
-                        if custom_id.startswith("nova:done:"):
-                            found.add(custom_id.split(":")[-1])
+                if msg.author.id == client.user.id:
+                    found |= _parse_alert_message(msg)
         except Exception as e:
             print(f"alerted history error (channel {cid}): {e}")
     return found
+
+def build_alert_embed(items: list, now: datetime) -> discord.Embed:
+    """items: [{card, due, owner}] เรียงตามเวลาครบกำหนด"""
+    lines = []
+    for it in items:
+        c = it["card"]
+        name = c["name"] if len(c["name"]) <= 70 else c["name"][:69] + "…"
+        who = f"{AVATARS.get(it['owner'], '')} {it['owner']}" if it["owner"] else "ทีม"
+        lines.append(f"⏳ <t:{int(it['due'].timestamp())}:R> • {who} • [{name}]({c['url']})")
+    embed = discord.Embed(title=f"{ALERT_TITLE} ({len(items)} งาน)", color=0xE24B4A, timestamp=now,
+                          description="\n".join(lines)[:4000])
+    embed.set_footer(text="เสร็จแล้วเลือกจากเมนูด้านล่างได้เลย (เลือกหลายงานได้ ต้องกดยืนยัน)")
+    return embed
+
+async def send_deadline_alerts(fresh: list, now: datetime):
+    """ส่งแจ้งเตือนรอบนี้ — หนึ่งข้อความ (ไม่เกิน ALERT_CHUNK งาน) ต่อห้อง แท็กเจ้าของงาน (แท็กคนละครั้งต่อรอบ)"""
+    mentioned = set()
+    for _gid, cid, names in notify_targets():
+        visible = sorted((f for f in fresh if f["owner"] is None or f["owner"] in names), key=lambda f: f["due"])
+        if not visible:
+            continue
+        try:
+            channel = client.get_channel(cid) or await client.fetch_channel(cid)
+            ids = set().union(*(f["ids"] for f in visible))
+            for n in range(0, len(visible), ALERT_CHUNK):
+                chunk = visible[n:n + ALERT_CHUNK]
+                to_ping = (ids - mentioned) if n == 0 else set()
+                await channel.send(
+                    content=" ".join(f"<@{u}>" for u in sorted(to_ping)) or None,
+                    embed=build_alert_embed(chunk, now),
+                    view=QuickDoneView([f["card"] for f in chunk], persistent=True),
+                    allowed_mentions=discord.AllowedMentions(users=[discord.Object(u) for u in to_ping]),
+                )
+            mentioned |= ids
+        except Exception as e:
+            print(f"deadline send error (channel {cid}): {e}")
 
 async def deadline_alert():
     await client.wait_until_ready()
@@ -517,6 +574,7 @@ async def deadline_alert():
             lists = await get_lists()
             done_ids = {v for k, v in lists.items() if "เสร็จ" in k}
             list_id_to_name = {v: k for k, v in lists.items()}
+            fresh = []
 
             for card in cards:
                 if not card.get("due"):
@@ -533,32 +591,15 @@ async def deadline_alert():
 
                 if 0 < diff_hours <= 24:
                     list_name = list_id_to_name.get(card["idList"], "")
-                    owner = next((m for m in MEMBERS if m in list_name), None)
-                    member = owner or "ทีม"
-
-                    embed = discord.Embed(
-                        title="🚨 ใกล้ถึงกำหนดส่งแล้ว โปรดตรวจสอบงานนี้",
-                        color=0xE24B4A, timestamp=now
-                    )
-                    embed.add_field(name="งาน", value=card["name"], inline=False)
-                    embed.add_field(name="ผู้รับผิดชอบ", value=f"{AVATARS.get(member,'')} {member}", inline=True)
-                    embed.add_field(name="เหลือเวลา", value=f"⏳ {int(diff_hours)} ชั่วโมงเท่านั้น!", inline=True)
-                    embed.add_field(name="ครบกำหนด", value=due_dt.strftime("%-d/%-m/%Y %H:%M น."), inline=True)
-
-                    for _gid, cid, names in notify_targets():
-                        if owner is not None and owner not in names:
-                            continue  # งานของทีมที่เซิร์ฟเวอร์นี้ไม่เห็น
-                        try:
-                            channel = client.get_channel(cid) or await client.fetch_channel(cid)
-                            await channel.send(embed=embed, view=DeadlineDoneView(card_id=card["id"], card_url=card["url"]))
-                        except Exception as e:
-                            print(f"deadline send error (channel {cid}): {e}")
-                    alerted.add(card["id"])
-                    print(f"⚠️ แจ้งเตือน: {card['name']} เหลือ {int(diff_hours)} ชั่วโมง")
-
+                    fresh.append({"card": card, "due": due_dt, "owner": _member_of_list(list_name),
+                                  "ids": card_owner_ids(card, list_name)})
                 elif diff_hours <= 0:
                     alerted.discard(card["id"])
 
+            if fresh:
+                await send_deadline_alerts(fresh, now)
+                alerted.update(f["card"]["id"] for f in fresh)
+                print(f"⚠️ แจ้งเตือนเดดไลน์ {len(fresh)} งาน")
         except Exception as e:
             print(f"deadline alert error: {e}")
         await asyncio.sleep(300)
@@ -668,10 +709,13 @@ def build_created_embed(ctx: dict, cat_icon: str, due_display, created: list):
         embed.add_field(name="หมายเหตุ", value=ctx["note"], inline=False)
     if multi:
         embed.set_footer(text="สร้างการ์ดแยกให้แต่ละทีม ปิดงานแยกกัน และจะแจ้งคนสั่งเมื่อเสร็จครบทุกทีม")
-    link_view = discord.ui.View()
+    link_view = discord.ui.View(timeout=600)
     for owner, _, card in created:
         link_view.add_item(discord.ui.Button(label=f"🔗 {owner}" if multi else "🔗 เปิดใน Trello",
                                              url=card["url"], style=discord.ButtonStyle.link))
+    if ctx.get("member"):  # ไม่ต้องเลือกคน/หัวข้อซ้ำ ไปกรอกชื่องานต่อได้เลย
+        again = {"member": ctx["member"], "category": ctx.get("category", ""), "assignees": list(ctx.get("assignees") or [])}
+        link_view.add_item(RepeatChoiceButton(again, row=1, label="➕ สร้างอีกงาน (คนและหัวข้อเดิม)"))
     return embed, link_view
 
 # ── วันครบกำหนด: บังคับตั้งตอนสร้างงาน ─────────────────────────────
@@ -899,10 +943,11 @@ class CardDetailModal(discord.ui.Modal, title="✏️ รายละเอี�
     async def on_submit(self, interaction: discord.Interaction):
         self.ctx["task"] = self.งาน.value
         self.ctx["note"] = self.หมายเหตุ.value.strip()
+        remember_last_choice(interaction.user.id, self.ctx)
         view = DateSelectView(ctx=self.ctx)
         await interaction.response.edit_message(
             content=f"**ขั้นตอน 4/5** — เลือกวันกำหนดส่ง (จำเป็นต้องระบุ)\n📋 งาน: **{self.งาน.value}**",
-            view=view
+            embed=None, view=view
         )
 
 # ── Step 1b: เลือกหัวข้อ ─────────────────────────────────────────
@@ -1184,13 +1229,41 @@ async def changestatus_command(interaction: discord.Interaction):
     view = member_flow_view(scope_names(interaction.guild_id), lambda ns: MemberForStatusView(ns), intro)
     await interaction.response.send_message(intro, view=view, ephemeral=True)
 
+# ผู้รับผิดชอบ/หัวข้อล่าสุดของแต่ละคน — ให้สร้างงานต่อเนื่องโดยข้ามขั้นเลือกได้ (อยู่ในหน่วยความจำ หายเมื่อ deploy)
+_last_choice: dict = {}
+
+def remember_last_choice(user_id: int, ctx: dict):
+    _last_choice[user_id] = {"member": ctx["member"], "category": ctx.get("category", ""),
+                             "assignees": list(ctx.get("assignees") or [])}
+
+def _choice_label(choice: dict) -> str:
+    who = ", ".join(display_assignee(x) for x in choice["assignees"]) if choice["assignees"] else choice["member"]
+    return f"{who} · {choice['category']}"
+
+class RepeatChoiceButton(discord.ui.Button):
+    """ข้ามขั้นเลือกคน/หัวข้อ: ใช้เหมือนครั้งก่อนแล้วไปกรอกชื่องานเลย"""
+    def __init__(self, choice: dict, row: int = 3, label: str = None):
+        super().__init__(label=(label or f"⚡ เหมือนครั้งก่อน: {_choice_label(choice)}")[:80],
+                         style=discord.ButtonStyle.success, row=row)
+        self.choice = choice
+
+    async def callback(self, interaction: discord.Interaction):
+        if not is_team_member(interaction) and not check_rate_limit(interaction.user.id):
+            await interaction.response.send_message(RATE_LIMIT_TEXT, ephemeral=True)
+            return
+        await interaction.response.send_modal(CardDetailModal(ctx=dict(self.choice, assignees=list(self.choice["assignees"]))))
+
 def newcard_start(interaction: discord.Interaction):
     """(intro, view) ของขั้นแรกของ /newcard — None ถ้าสร้างเกินโควต้าต่อชั่วโมง (คนนอกทีม)"""
     if not is_team_member(interaction) and not check_rate_limit(interaction.user.id):
         return None
     intro = "**📋 สร้างงานใหม่** — มอบหมายงานนี้ให้ใคร?"
     names = scope_names(interaction.guild_id)
-    return intro, member_flow_view(names, lambda ns: MemberSelectView(ns, all_names=names), intro, multi=True)
+    view = member_flow_view(names, lambda ns: MemberSelectView(ns, all_names=names), intro, multi=True)
+    last = _last_choice.get(interaction.user.id)
+    if last:
+        view.add_item(RepeatChoiceButton(last))
+    return intro, view
 
 RATE_LIMIT_TEXT = f"⏳ คุณสร้างงานครบ {CARD_RATE_LIMIT} งานในชั่วโมงนี้แล้ว กรุณารอสักครู่แล้วลองใหม่"
 
@@ -2840,13 +2913,26 @@ class SearchModal(discord.ui.Modal, title="🔍 ค้นหางาน"):
     คำค้น = discord.ui.TextInput(label="คำที่จะค้นหา", placeholder="ชื่องานหรือหมายเหตุ เช่น BIC หรือ Topps",
                                   required=True, max_length=100)
 
+    def __init__(self, new_message: bool = False):
+        super().__init__()
+        self.new_message = new_message  # True = เปิดจากแผงปุ่มสาธารณะ: ตอบเป็นข้อความใหม่ที่เห็นคนเดียว ไม่แก้ทับแผง
+
     async def on_submit(self, interaction: discord.Interaction):
-        await interaction.response.defer()
         try:
-            embed = await build_search_embed(self.คำค้น.value, interaction.guild_id)
-            await interaction.edit_original_response(content=None, embed=embed, view=None)
+            if self.new_message:
+                await interaction.response.defer(ephemeral=True, thinking=True)
+                embed = await build_search_embed(self.คำค้น.value, interaction.guild_id)
+                await interaction.followup.send(embed=embed, ephemeral=True)
+            else:
+                await interaction.response.defer()
+                embed = await build_search_embed(self.คำค้น.value, interaction.guild_id)
+                await interaction.edit_original_response(content=None, embed=embed, view=None)
         except Exception as e:
-            await interaction.edit_original_response(content=f"❌ เกิดข้อผิดพลาด: {e}", embed=None, view=None)
+            msg = f"❌ เกิดข้อผิดพลาด: {e}"
+            if self.new_message:
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.edit_original_response(content=msg, embed=None, view=None)
 
 class HubView(discord.ui.View):
     """เมนู /nova — ปุ่มแต่ละอันพาเข้าสู่ขั้นตอนนั้นต่อในข้อความเดิม (เห็นเฉพาะคนที่เรียก)"""
@@ -2861,7 +2947,8 @@ class HubView(discord.ui.View):
                   ("📅 ปฏิทิน", self._calendar, discord.ButtonStyle.secondary, 1, True),
                   ("🔍 ค้นหางาน", self._search, discord.ButtonStyle.secondary, 1, True),
                   ("✏️ แก้ไขงาน", self._edit, discord.ButtonStyle.secondary, 2, is_team),
-                  ("🔄 เปลี่ยนสถานะ", self._status, discord.ButtonStyle.secondary, 2, is_team)]
+                  ("🔄 เปลี่ยนสถานะ", self._status, discord.ButtonStyle.secondary, 2, is_team),
+                  ("📌 โพสต์แผงปุ่มในห้องนี้", self._post_panel, discord.ButtonStyle.secondary, 3, is_team)]
         for label, cb, style, row, show in specs:
             if show:
                 b = discord.ui.Button(label=label, style=style, row=row)
@@ -2930,6 +3017,16 @@ class HubView(discord.ui.View):
     async def _search(self, interaction: discord.Interaction):
         await interaction.response.send_modal(SearchModal())
 
+    async def _post_panel(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        try:
+            await interaction.channel.send(embed=panel_embed(), view=PanelView())
+            await interaction.edit_original_response(
+                content="✅ โพสต์แผงปุ่มในห้องนี้แล้วครับ (ปักหมุดไว้ได้เลยถ้าต้องการ)", embed=None, view=None)
+        except Exception as e:
+            await interaction.edit_original_response(
+                content=f"❌ โพสต์ไม่สำเร็จ: {e}\nตรวจสอบว่าบอทมีสิทธิ์ส่งข้อความในห้องนี้", embed=None, view=None)
+
     async def _edit(self, interaction: discord.Interaction):
         intro = "**✏️ แก้ไขงาน** — ต้องการแก้ไขงานของใคร?"
         view = member_flow_view(scope_names(interaction.guild_id), lambda ns: EditMemberSelectView(ns), intro)
@@ -2940,9 +3037,8 @@ class HubView(discord.ui.View):
         view = member_flow_view(scope_names(interaction.guild_id), lambda ns: MemberForStatusView(ns), intro)
         await interaction.response.edit_message(content=intro, embed=None, view=view)
 
-@tree.command(name="nova", description="เรียก NOVA — เลือกสิ่งที่อยากทำ แล้วพาไปทำต่อ")
-async def nova_command(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
+async def build_hub(interaction: discord.Interaction):
+    """ข้อความทักทาย + เมนู /nova (ใช้ทั้งคำสั่งและปุ่ม 'เมนูเพิ่มเติม' ของแผง)"""
     member = DISCORD_ID_TO_MEMBER.get(interaction.user.id)
     text = f"👋 สวัสดีครับ{(' คุณ' + member) if member else ''} ให้ NOVA ช่วยอะไรดีครับ?"
     if member:
@@ -2955,7 +3051,86 @@ async def nova_command(interaction: discord.Interaction):
                      if cards else "\nตอนนี้คุณไม่มีงานค้างเลย 🎉")
         except Exception as e:
             print(f"nova hub summary error: {e}")
-    await interaction.followup.send(text, view=HubView(member, is_team_member(interaction), interaction.user.id), ephemeral=True)
+    return text, HubView(member, is_team_member(interaction), interaction.user.id)
+
+@tree.command(name="nova", description="เรียก NOVA — เลือกสิ่งที่อยากทำ แล้วพาไปทำต่อ")
+async def nova_command(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    text, view = await build_hub(interaction)
+    await interaction.followup.send(text, view=view, ephemeral=True)
+
+# ── แผงปุ่มกลาง: โพสต์ไว้ในห้อง ใครก็กดได้ (ผลลัพธ์เห็นเฉพาะคนกด) ──────────
+def panel_embed() -> discord.Embed:
+    return discord.Embed(
+        title="🧭 NOVA — ศูนย์กลางงาน",
+        description="กดปุ่มด้านล่างได้เลย ไม่ต้องพิมพ์คำสั่ง\nผลลัพธ์จะเห็นเฉพาะคนที่กดครับ",
+        color=0x7F77DD)
+
+class PanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def _ephemeral(self, interaction: discord.Interaction, work):
+        """ตอบแบบเห็นคนเดียวเสมอ (กันไม่ให้แก้ทับแผงสาธารณะ)"""
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await work()
+        except Exception as e:
+            await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
+
+    @discord.ui.button(label="➕ สร้างงานใหม่", style=discord.ButtonStyle.success, custom_id="nova:panel:new", row=0)
+    async def btn_new(self, interaction: discord.Interaction, button: discord.ui.Button):
+        start = newcard_start(interaction)
+        if start is None:
+            await interaction.response.send_message(RATE_LIMIT_TEXT, ephemeral=True)
+            return
+        await interaction.response.send_message(start[0], view=start[1], ephemeral=True)
+
+    @discord.ui.button(label="📋 งานของฉัน", style=discord.ButtonStyle.primary, custom_id="nova:panel:mine", row=0)
+    async def btn_mine(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async def work():
+            member = DISCORD_ID_TO_MEMBER.get(interaction.user.id)
+            if member is None:
+                await interaction.followup.send("❌ ไม่พบชื่อของคุณในทีม — ใช้ `/mywork` แล้วเลือกชื่อแทนได้ครับ", ephemeral=True)
+                return
+            view = await build_mywork_view(member)
+            kwargs = {"view": view} if view.children else {}
+            await interaction.followup.send(embed=view.build_embed(), ephemeral=True, **kwargs)
+        await self._ephemeral(interaction, work)
+
+    @discord.ui.button(label="📊 ภาพรวมทีม", style=discord.ButtonStyle.primary, custom_id="nova:panel:overview", row=0)
+    async def btn_overview(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async def work():
+            active = await get_active_entries(scope_names(interaction.guild_id))
+            embed = build_summary_embed("📋 งานที่ยังไม่เสร็จ", 0x7F77DD, datetime.now(TZ), active)
+            await interaction.followup.send(embed=embed, view=StatusView(), ephemeral=True)
+        await self._ephemeral(interaction, work)
+
+    @discord.ui.button(label="⚠️ งานเลยกำหนด", style=discord.ButtonStyle.danger, custom_id="nova:panel:overdue", row=1)
+    async def btn_overdue(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._ephemeral(interaction, lambda: send_overdue_view(interaction))
+
+    @discord.ui.button(label="📅 ปฏิทิน", style=discord.ButtonStyle.secondary, custom_id="nova:panel:calendar", row=1)
+    async def btn_calendar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async def work():
+            now = datetime.now(TZ)
+            view = CalendarView("month", now.year, now.month, _week_start_of(now.date()), None, [],
+                                scope_names(interaction.guild_id))
+            file, items = await view._build()
+            view._sync(items)
+            await interaction.followup.send(content=view._caption(), file=file, view=view, ephemeral=True)
+        await self._ephemeral(interaction, work)
+
+    @discord.ui.button(label="🔍 ค้นหา", style=discord.ButtonStyle.secondary, custom_id="nova:panel:search", row=1)
+    async def btn_search(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(SearchModal(new_message=True))
+
+    @discord.ui.button(label="🧭 เมนูเพิ่มเติม", style=discord.ButtonStyle.secondary, custom_id="nova:panel:more", row=1)
+    async def btn_more(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async def work():
+            text, view = await build_hub(interaction)
+            await interaction.followup.send(text, view=view, ephemeral=True)
+        await self._ephemeral(interaction, work)
 
 _background_tasks_started = False
 
@@ -2984,6 +3159,7 @@ async def main():
     client.add_dynamic_items(DoneCardButton)
     client.add_view(QuickDoneView([{"id": "0", "name": "-"}], persistent=True))
     client.add_view(StatusView())
+    client.add_view(PanelView())
     async with client:
         await client.start(DISCORD_TOKEN)
 
