@@ -444,7 +444,7 @@ async def status_command(interaction: discord.Interaction):
     try:
         active = await get_active_entries(scope_names(interaction.guild_id))
         embed = build_summary_embed("📋 งานที่ยังไม่เสร็จ", 0x7F77DD, datetime.now(TZ), active)
-        await interaction.followup.send(embed=embed)
+        await interaction.followup.send(embed=embed, view=StatusView())
     except Exception as e:
         await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}")
 
@@ -546,7 +546,7 @@ async def post_daily_summary(cid: int, names: list, now: datetime, title_prefix:
     channel = client.get_channel(cid) or await client.fetch_channel(cid)
     active = await get_active_entries(names)
     embed = build_summary_embed(f"{title_prefix}⏰ สรุปงานประจำวัน — {now.strftime('%-H:%M น.')}", 0xBA7517, now, active)
-    await channel.send(embed=embed)
+    await channel.send(embed=embed, view=StatusView())
 
 # ── background: daily notify (ใช้ last_sent กันยิงซ้ำ) ───────────
 async def daily_notify():
@@ -1283,15 +1283,18 @@ class MyWorkDoneSelect(discord.ui.Select):
         await self.owner.on_done(interaction, list(interaction.data.get("values") or []))
 
 class MyWorkView(discord.ui.View):
-    """/mywork ส่วนตัว: แสดงทีละหน้า (25 งาน) เลือกกดเสร็จได้หลายงาน และเปิดหน้าอื่นได้"""
-    def __init__(self, member: str, cards: list, title: str = None, empty_text: str = None, show_age: bool = False):
+    """รายการงานส่วนตัว: แสดงทีละหน้า (25 งาน) เลือกกดเสร็จหลายงาน (ต้องยืนยัน) และสลับมุมมองได้
+    modes = [{"label", "title", "empty_text", "cards", "show_age"}] — label คือชื่อปุ่มที่ใช้สลับไปมุมมองนั้น"""
+    def __init__(self, member: str, modes: list, show_owner: bool = False, start: int = 0):
         super().__init__(timeout=600)
-        self.member, self.cards, self.page = member, cards, 0
-        self.title = title or f"{AVATARS.get(member, '')} งานของ {member} ที่ยังค้างอยู่"
-        self.empty_text = empty_text or "ไม่มีงานค้างเลย ดีเยี่ยม 🎉"
-        self.show_age = show_age
+        self.member, self.modes, self.mode, self.page = member, modes, start, 0
+        self.show_owner = show_owner
         self.pending = None  # งานที่เลือกไว้ รอยืนยัน
         self._rebuild()
+
+    @property
+    def cards(self) -> list:
+        return self.modes[self.mode]["cards"]
 
     @property
     def pages(self) -> int:
@@ -1304,8 +1307,6 @@ class MyWorkView(discord.ui.View):
     def _rebuild(self):
         self.clear_items()
         self.page = min(self.page, self.pages - 1)
-        if not self.cards:
-            return
         if self.pending:
             ok = discord.ui.Button(label=f"✅ ยืนยัน เสร็จแล้ว {len(self.pending)} งาน", style=discord.ButtonStyle.success)
             back = discord.ui.Button(label="❌ ยกเลิก", style=discord.ButtonStyle.secondary)
@@ -1313,22 +1314,29 @@ class MyWorkView(discord.ui.View):
             self.add_item(ok)
             self.add_item(back)
             return
-        self.add_item(MyWorkDoneSelect(self, self._page_cards()))
-        if self.pages > 1:
-            prev_btn = discord.ui.Button(label="◀ ก่อนหน้า", row=1, disabled=self.page == 0)
-            next_btn = discord.ui.Button(label="ถัดไป ▶", row=1, disabled=self.page >= self.pages - 1)
-            prev_btn.callback = lambda i: self._goto(i, self.page - 1)
-            next_btn.callback = lambda i: self._goto(i, self.page + 1)
-            self.add_item(prev_btn)
-            self.add_item(next_btn)
+        if self.cards:
+            self.add_item(MyWorkDoneSelect(self, self._page_cards()))
+            if self.pages > 1:
+                prev_btn = discord.ui.Button(label="◀ ก่อนหน้า", row=1, disabled=self.page == 0)
+                next_btn = discord.ui.Button(label="ถัดไป ▶", row=1, disabled=self.page >= self.pages - 1)
+                prev_btn.callback = lambda i: self._goto(i, self.page - 1)
+                next_btn.callback = lambda i: self._goto(i, self.page + 1)
+                self.add_item(prev_btn)
+                self.add_item(next_btn)
+        if len(self.modes) > 1:
+            other = self.modes[1 - self.mode]
+            sw = discord.ui.Button(label=f"{other['label']} ({len(other['cards'])})", style=discord.ButtonStyle.primary, row=2)
+            sw.callback = self._switch
+            self.add_item(sw)
 
     def view_or_none(self):
-        return self if self.cards else None
+        return self if self.children else None
 
     def build_embed(self) -> discord.Embed:
-        embed = discord.Embed(title=self.title, color=0x7F77DD)
+        spec = self.modes[self.mode]
+        embed = discord.Embed(title=spec["title"], color=0x7F77DD)
         if not self.cards:
-            embed.description = self.empty_text
+            embed.description = spec["empty_text"]
             return embed
         now = datetime.now(TZ)
         lines = []
@@ -1342,10 +1350,13 @@ class MyWorkView(discord.ui.View):
                     pass
             status = "🔄" if "กำลังทำ" in c["list_name"] else "📋"
             name = c["name"] if len(c["name"]) <= 120 else c["name"][:119] + "…"
+            owner = ""
+            if self.show_owner and (who := _member_of_list(c["list_name"])):
+                owner = f"{AVATARS.get(who, '')} {who} · "
             age = ""
-            if self.show_age and (days := card_idle_days(c, now)) is not None:
+            if spec.get("show_age") and (days := card_idle_days(c, now)) is not None:
                 age = f" · เงียบมา {days} วัน"
-            lines.append(f"{status} {name}{due}{age}")
+            lines.append(f"{status} {owner}{name}{due}{age}")
         embed.description = "\n".join(f"• {l}" for l in lines)[:4000]
         if self.pages > 1:
             a = self.page * QUICKDONE_MAX
@@ -1356,6 +1367,11 @@ class MyWorkView(discord.ui.View):
         self.page = page
         self._rebuild()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _switch(self, interaction: discord.Interaction):
+        self.mode, self.page = 1 - self.mode, 0
+        self._rebuild()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self.view_or_none())
 
     async def on_done(self, interaction: discord.Interaction, card_ids: list):
         """เลือกงานแล้ว → ขอให้ยืนยันก่อน (ยังไม่ย้ายอะไร)"""
@@ -1368,7 +1384,7 @@ class MyWorkView(discord.ui.View):
     async def _cancel(self, interaction: discord.Interaction):
         self.pending = None
         self._rebuild()
-        await interaction.response.edit_message(content=None, embed=self.build_embed(), view=self)
+        await interaction.response.edit_message(content=None, embed=self.build_embed(), view=self.view_or_none())
 
     async def _confirm(self, interaction: discord.Interaction):
         await interaction.response.defer()
@@ -1379,7 +1395,8 @@ class MyWorkView(discord.ui.View):
             done_list = next((v for k, v in lists.items() if "เสร็จ" in k), None)
             moved, failed = await complete_cards(card_ids, done_list, interaction.user)
             gone = set(card_ids) - {c["id"] for c in failed}
-            self.cards = [c for c in self.cards if c["id"] not in gone]
+            for m in self.modes:  # งานเดียวกันอาจอยู่ทั้งสองมุมมอง
+                m["cards"] = [c for c in m["cards"] if c["id"] not in gone]
             self._rebuild()
             await interaction.edit_original_response(
                 content=_done_summary([c["name"] for c in moved], failed),
@@ -1387,6 +1404,60 @@ class MyWorkView(discord.ui.View):
             )
         except Exception as e:
             self._rebuild()
+            await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
+
+async def build_mywork_view(member: str, start: int = 0) -> MyWorkView:
+    """/mywork: มุมมอง 'ทั้งหมด' + ปุ่มสลับไป 'เงียบเกิน STALE_DAYS วัน' (รวมงานกลางของทีม)"""
+    now = datetime.now(TZ)
+    own = sort_by_due(await fetch_member_cards(member))
+    stale = filter_stale(await fetch_scope_cards(member), now)
+    return MyWorkView(member, [
+        {"label": "📋 ทั้งหมด", "title": f"{AVATARS.get(member, '')} งานของ {member} ที่ยังค้างอยู่",
+         "empty_text": "ไม่มีงานค้างเลย ดีเยี่ยม 🎉", "cards": own, "show_age": False},
+        {"label": f"🧹 เงียบเกิน {STALE_DAYS} วัน",
+         "title": f"🧹 งานเงียบเกิน {STALE_DAYS} วัน — {AVATARS.get(member, '')} {member} (รวมงานกลางของทีม)",
+         "empty_text": f"ไม่มีงานค้างนานเกิน {STALE_DAYS} วันเลย ดีเยี่ยม 🎉", "cards": stale, "show_age": True},
+    ], start=start)
+
+async def get_overdue_cards(guild_id) -> list:
+    """งานที่เลยกำหนดแล้วยังไม่เสร็จ ในขอบเขตของเซิร์ฟเวอร์นั้น เรียงจากเลยมานานสุด"""
+    lists = await get_lists()
+    done_ids = {v for k, v in lists.items() if "เสร็จ" in k}
+    id_to_name = {v: k for k, v in lists.items()}
+    names = scope_names(guild_id)
+    now = datetime.now(TZ)
+    out = []
+    for card in await get_all_cards():
+        if card["idList"] in done_ids or not card.get("due"):
+            continue
+        if datetime.fromisoformat(card["due"].replace("Z", "+00:00")).astimezone(TZ) >= now:
+            continue
+        list_name = id_to_name.get(card["idList"], "")
+        member = _member_of_list(list_name)
+        if member is not None and member not in names:
+            continue
+        out.append({**card, "list_name": list_name})
+    return sort_by_due(out)
+
+async def send_overdue_view(interaction: discord.Interaction, note: str = None):
+    """ตอบกลับแบบเห็นคนเดียว: งานเลยกำหนดของทั้งทีม กดเสร็จหลายงานได้ (ต้องยืนยัน)"""
+    cards = await get_overdue_cards(interaction.guild_id)
+    view = MyWorkView("ทีม", [{"label": "", "title": "⚠️ งานที่เลยกำหนดส่งแล้ว", "cards": cards,
+                              "empty_text": "ไม่มีงานที่เลยกำหนดส่ง ดีเยี่ยม 🎉", "show_age": False}], show_owner=True)
+    kwargs = {"view": view} if view.children else {}
+    await interaction.followup.send(content=note, embed=view.build_embed(), ephemeral=True, **kwargs)
+
+class StatusView(discord.ui.View):
+    """ปุ่มใต้ /status และสรุปประจำวัน — กดได้ตลอด (persistent)"""
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="⚠️ ดูงานเลยกำหนด", style=discord.ButtonStyle.danger, custom_id="nova:status:overdue")
+    async def btn_overdue(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await send_overdue_view(interaction)
+        except Exception as e:
             await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
 
 MEMBER_CHOICES = [app_commands.Choice(name=n, value=n) for n in PEOPLE]
@@ -1406,9 +1477,8 @@ async def mywork_command(interaction: discord.Interaction, ชื่อ: app_com
             )
             return
     try:
-        cards = sort_by_due(await fetch_member_cards(member))
-        view = MyWorkView(member, cards)
-        kwargs = {"view": view} if view.cards else {}  # followup.send รับ view=None ไม่ได้
+        view = await build_mywork_view(member)
+        kwargs = {"view": view} if view.children else {}  # followup.send รับ view=None ไม่ได้
         await interaction.followup.send(embed=view.build_embed(), ephemeral=True, **kwargs)
     except Exception as e:
         await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
@@ -1520,65 +1590,13 @@ async def send_personal_summaries(now: datetime, h: int, mn: int, test: bool = F
 # /overdue — โชว์งานที่เลยกำหนดแล้วยังไม่เสร็จ
 # ══════════════════════════════════════════════════════════════════
 
-@tree.command(name="overdue", description="ดูงานที่เลยกำหนดแล้วแต่ยังไม่เสร็จ")
+@tree.command(name="overdue", description="(ย้ายไปที่ปุ่ม ⚠️ ใต้ /status แล้ว — คำสั่งนี้จะถูกเอาออก)")
 async def overdue_command(interaction: discord.Interaction):
-    await interaction.response.defer()
+    await interaction.response.defer(ephemeral=True)
     try:
-        lists = await get_lists()
-        done_ids = {v for k, v in lists.items() if "เสร็จ" in k}
-        list_id_to_name = {v: k for k, v in lists.items()}
-        cards = await get_all_cards()
-        now = datetime.now(TZ)
-
-        names = scope_names(interaction.guild_id)
-        overdue_items = []
-        for card in cards:
-            if card["idList"] in done_ids:
-                continue
-            if not card.get("due"):
-                continue
-            due_dt = datetime.fromisoformat(card["due"].replace("Z", "+00:00")).astimezone(TZ)
-            if due_dt >= now:
-                continue
-            list_name = list_id_to_name.get(card["idList"], "")
-            member = next((m for m in MEMBERS if m in list_name), "?")
-            if member != "?" and member not in names:
-                continue
-            diff = now - due_dt
-            overdue_items.append({
-                "card": card,
-                "member": member,
-                "due_dt": due_dt,
-                "days": diff.days,
-                "hours": int(diff.total_seconds() / 3600),
-            })
-
-        overdue_items.sort(key=lambda it: it["hours"], reverse=True)
-
-        embed = discord.Embed(
-            title="⚠️ งานที่เลยกำหนดส่งแล้ว",
-            color=0xFF0000, timestamp=now
-        )
-        if not overdue_items:
-            embed.description = "ไม่มีงานที่เลยกำหนดส่ง ดีเยี่ยม 🎉"
-        else:
-            by_member: dict = {}
-            for item in overdue_items:
-                by_member.setdefault(item["member"], []).append(item)
-            for member, items in by_member.items():
-                lines = []
-                for item in items:
-                    late = f"{item['days']} วัน" if item["days"] >= 1 else f"{item['hours']} ชม."
-                    lines.append(f"• ⚠️ {item['card']['name']} *(เลยมา {late})*")
-                add_lines_fields(embed, f"{AVATARS.get(member,'')} {member} ({len(items)} งาน)", lines)
-            if len(overdue_items) > 25 and not embed.footer.text:
-                embed.set_footer(text=f"เมนูเลือกกดเสร็จด้านล่างแสดงได้ 25 จาก {len(overdue_items)} งาน เรียงจากเลยกำหนดมากสุด")
-            view = QuickDoneView([item["card"] for item in overdue_items], persistent=True)
-            await interaction.followup.send(embed=embed, view=view)
-            return
-        await interaction.followup.send(embed=embed)
+        await send_overdue_view(interaction, note="💡 คำสั่ง `/overdue` จะถูกเอาออกเร็วๆ นี้ — ใช้ `/status` แล้วกดปุ่ม ⚠️ ดูงานเลยกำหนด แทนครับ")
     except Exception as e:
-        await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}")
+        await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
 
 # ══════════════════════════════════════════════════════════════════
 # /search — ค้นหา card จากชื่อ/หมายเหตุ ข้ามทุก list
@@ -2604,7 +2622,7 @@ async def stale_report_loop():
             await send_stale_reports(now)
         await asyncio.sleep(60)
 
-@tree.command(name="stale", description="ดูงานที่ไม่มีความเคลื่อนไหวนาน พร้อมกดเสร็จหลายงานได้")
+@tree.command(name="stale", description="(ย้ายไปที่ปุ่ม 🧹 ใน /mywork แล้ว — คำสั่งนี้จะถูกเอาออก)")
 @app_commands.describe(ชื่อ="เลือกชื่อ (เว้นว่างไว้ = ดูของตัวเองอัตโนมัติ)")
 @app_commands.choices(ชื่อ=MEMBER_CHOICES)
 async def stale_command(interaction: discord.Interaction, ชื่อ: app_commands.Choice[str] = None):
@@ -2614,11 +2632,11 @@ async def stale_command(interaction: discord.Interaction, ชื่อ: app_comm
         await interaction.followup.send("❌ ไม่พบข้อมูลผู้ใช้ กรุณาระบุพารามิเตอร์ 'ชื่อ' ด้วยตนเอง", ephemeral=True)
         return
     try:
-        cards = filter_stale(await fetch_scope_cards(member), datetime.now(TZ))
-        view = MyWorkView(member, cards, title=f"🧹 งานเงียบเกิน {STALE_DAYS} วัน — {AVATARS.get(member, '')} {member}",
-                          empty_text=f"ไม่มีงานค้างนานเกิน {STALE_DAYS} วันเลย ดีเยี่ยม 🎉", show_age=True)
-        kwargs = {"view": view} if view.cards else {}
-        await interaction.followup.send(embed=view.build_embed(), ephemeral=True, **kwargs)
+        view = await build_mywork_view(member, start=1)
+        kwargs = {"view": view} if view.children else {}
+        await interaction.followup.send(
+            content="💡 คำสั่ง `/stale` จะถูกเอาออกเร็วๆ นี้ — ใช้ `/mywork` แล้วกดปุ่ม 🧹 เงียบเกิน 14 วัน แทนครับ",
+            embed=view.build_embed(), ephemeral=True, **kwargs)
     except Exception as e:
         await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
 
@@ -2812,6 +2830,7 @@ async def on_ready():
 async def main():
     client.add_dynamic_items(DoneCardButton)
     client.add_view(QuickDoneView([{"id": "0", "name": "-"}], persistent=True))
+    client.add_view(StatusView())
     async with client:
         await client.start(DISCORD_TOKEN)
 
