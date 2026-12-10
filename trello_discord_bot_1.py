@@ -663,6 +663,44 @@ CATEGORIES = [
     ("📌", "อื่นๆ"),
 ]
 
+# หัวข้องานแยกตามทีม — ร่างจากหัวข้อที่ใช้จริงในการ์ดบน Trello (ทีมวิดีโอ/คอนเทนต์ข้อมูลน้อย แก้รายการตรงนี้ได้เลย)
+TEAM_CATEGORIES = {
+    "กราฟิก": [("🏪", "หน้าร้าน"), ("🌐", "เว็บไซต์"), ("🎨", "เกรดดิ้ง"), ("🎪", "อีเว้นท์"),
+               ("☕", "เบรค"), ("🎬", "วีดีโอ"), ("📌", "อื่นๆ")],
+    "วิดีโอ": [("🎬", "วีดีโอ"), ("☕", "เบรค"), ("📌", "อื่นๆ")],
+    "คอนเทนต์": [("🌐", "เว็บไซต์"), ("📌", "อื่นๆ")],
+}
+
+def category_icon(name: str) -> str:
+    for cats in [CATEGORIES, *TEAM_CATEGORIES.values()]:
+        for ic, nm in cats:
+            if nm == name:
+                return ic
+    return "📌"
+
+def categories_for(member: str, assignees: list = None) -> list:
+    """หัวข้อที่เลือกได้: รวมของทุกทีมที่เกี่ยวข้อง (ไม่ซ้ำ) — ไม่รู้ทีมให้ใช้ชุดกลาง"""
+    teams = []
+    def add(t):
+        if t in TEAM_CATEGORIES and t not in teams:
+            teams.append(t)
+    if member in PEOPLE:
+        add(PEOPLE[member]["team"])
+    for tok in assignees or []:
+        if tok.startswith("ทีม:"):
+            add(tok[4:])
+        elif tok in PEOPLE:
+            add(PEOPLE[tok]["team"])
+    if not teams:
+        return list(CATEGORIES)
+    out, seen = [], set()
+    for t in teams:
+        for ic, nm in TEAM_CATEGORIES[t]:
+            if nm not in seen:
+                seen.add(nm)
+                out.append((ic, nm))
+    return out[:25]
+
 def make_placements(tokens: list) -> list:
     """หนึ่งการ์ดต่อทีมที่เกี่ยวข้อง: [(ลิสต์ที่วาง, โทเคนผู้รับผิดชอบของการ์ดนั้น)]
     ทีมที่เลือกทั้งทีม → ลิสต์กลางของทีม, คนรายบุคคลของทีมที่ไม่ได้เลือกทั้งทีม → ลิสต์คนแรกของทีมนั้น"""
@@ -824,7 +862,7 @@ class CustomTimeModal(discord.ui.Modal, title="⏰ กรอกเวลาเ�
             if ctx["member"] not in lists:
                 await interaction.followup.send(f"❌ ไม่พบลิสต์ของ {ctx['member']} ในบอร์ด", ephemeral=True)
                 return
-            cat_icon = next((ic for ic, nm in CATEGORIES if nm == ctx.get("category", "")), "📌")
+            cat_icon = category_icon(ctx.get("category", ""))
             card_name = f"[{ctx.get('category','')}] {ctx['task']}"
             dup = await find_duplicate_active_card(card_name)
             if dup:
@@ -903,7 +941,7 @@ class TimeSelectView(discord.ui.View):
                 await interaction.followup.send(f"❌ ไม่พบลิสต์ของ {ctx['member']} ในบอร์ด")
                 return
 
-            cat_icon = next((ic for ic, nm in CATEGORIES if nm == ctx.get("category", "")), "📌")
+            cat_icon = category_icon(ctx.get("category", ""))
             card_name = f"[{ctx.get('category','')}] {ctx['task']}"
 
             dup = await find_duplicate_active_card(card_name)
@@ -992,7 +1030,7 @@ class CategorySelect(discord.ui.Select):
     def __init__(self, member: str, assignees: list = None):
         options = [
             discord.SelectOption(label=f"{ic} {nm}", value=nm)
-            for ic, nm in CATEGORIES
+            for ic, nm in categories_for(member, assignees)
         ]
         super().__init__(placeholder="เลือกหัวข้องาน...", options=options)
         self.member = member
