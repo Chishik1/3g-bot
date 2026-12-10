@@ -2497,6 +2497,62 @@ def render_week_png(week_start, items: list, member_filter: str = None, names: l
             d.text((cx - d.textlength(t, font=f_cnt) / 2, top + TILE_H - 50), t, font=f_cnt, fill=(170, 170, 185))
     return _png(img)
 
+def render_range_png(start, days: int, items: list, member_filter: str = None, names: list = None) -> bytes:
+    """ปฏิทินช่วงต่อเนื่อง (เช่น 30 วันนับจากวันนี้) เป็นตารางสัปดาห์ เริ่มวันอาทิตย์ เหมือนมุมมองรายเดือน"""
+    end = start + timedelta(days=days - 1)
+    by_day = {}
+    for it in items:
+        if start <= it["due"].date() <= end:
+            by_day.setdefault(it["due"].date(), []).append(it)
+    range_items = [it for v in by_day.values() for it in v]
+    offset = (start.weekday() + 1) % 7  # จำนวนช่องว่างก่อนวันแรก (อาทิตย์ = 0)
+    rows = -(-(offset + days) // 7)
+    f_title, f_sub, f_leg = _load_font(_FONT_BOLD, 46), _load_font(_FONT_REGULAR, 22), _load_font(_FONT_REGULAR, 21)
+    f_dow, f_day, f_badge = _load_font(_FONT_BOLD, 24), _load_font(_FONT_BOLD, 34), _load_font(_FONT_BOLD, 28)
+    f_mon = _load_font(_FONT_BOLD, 19)
+    col_w, CELL_H, DOW_H = (CAL_W - 2 * CAL_M) // 7, 112, 44
+    probe = Image.new("RGB", (CAL_W, 10))
+    top = _cal_header(ImageDraw.Draw(probe), "", member_filter, range_items, (f_title, f_sub, f_leg))
+    img = Image.new("RGB", (CAL_W, top + DOW_H + CELL_H * rows + CAL_M), (250, 250, 252))
+    d = ImageDraw.Draw(img)
+    rng = (f"{start.day} {THAI_MONTH_SHORT[start.month - 1]} – {end.day} {THAI_MONTH_SHORT[end.month - 1]} {end.year + 543}")
+    _cal_header(d, f"{days} วันข้างหน้า • {rng}", member_filter, range_items, (_load_font(_FONT_BOLD, 40), f_sub, f_leg))
+    now = datetime.now(TZ)
+    today = now.date()
+    for c, label in enumerate(THAI_DOW_SHORT_SUN_FIRST):
+        x = CAL_M + c * col_w
+        d.rectangle((x, top, x + col_w, top + DOW_H), fill=(236, 237, 243))
+        d.text((x + (col_w - d.textlength(label, font=f_dow)) / 2, top + 6), label, font=f_dow, fill=(70, 70, 85))
+    for k in range(rows * 7):
+        r, c = divmod(k, 7)
+        x, y = CAL_M + c * col_w, top + DOW_H + r * CELL_H
+        n = k - offset
+        if n < 0 or n >= days:
+            d.rectangle((x, y, x + col_w, y + CELL_H), fill=(246, 247, 250), outline=(226, 228, 236))
+            continue
+        day = start + timedelta(days=n)
+        its = by_day.get(day, [])
+        late = bool(its) and any(it["due"] < now for it in its)
+        d.rectangle((x, y, x + col_w, y + CELL_H), fill=_day_tint(len(its), late), outline=(226, 228, 236))
+        num = str(day.day)
+        if day == today:
+            d.ellipse((x + 8, y + 7, x + 56, y + 55), fill=(66, 133, 244))
+            d.text((x + 32 - d.textlength(num, font=f_day) / 2, y + 9), num, font=f_day, fill=(255, 255, 255))
+        else:
+            d.text((x + 14, y + 9), num, font=f_day, fill=(200, 55, 55) if late else (45, 45, 60))
+        if day.day == 1 or n == 0:  # บอกเดือนที่วันแรกของช่วงและวันที่ 1 ของแต่ละเดือน
+            d.text((x + 14, y + 52), THAI_MONTH_SHORT[day.month - 1], font=f_mon, fill=(120, 90, 200))
+        if its:
+            _draw_badge(d, x + col_w - 8, y + 10, len(its), f_badge, late)
+            _draw_dots(d, x + 14, y + CELL_H - 32, _members_by_count(its))
+    return _png(img)
+
+async def build_range_message(start, days: int, member_filter: str = None, names: list = None):
+    items = await get_calendar_items(member_filter, names)
+    loop = asyncio.get_running_loop()
+    png = await loop.run_in_executor(None, partial(render_range_png, start, days, items, member_filter, names))
+    return discord.File(io.BytesIO(png), filename=f"calendar-{days}d-{start.isoformat()}.png"), items
+
 async def build_week_message(week_start, member_filter: str = None, names: list = None):
     items = await get_calendar_items(member_filter, names)
     loop = asyncio.get_running_loop()
@@ -2789,13 +2845,56 @@ def build_week_embed(items: list, week_start, overdue_count: int) -> discord.Emb
         embed.set_footer(text=f"⚠️ มีงานเลยกำหนดค้างอยู่ {overdue_count} งาน ดูได้ที่ปุ่ม ⚠️ ใต้ /status")
     return embed
 
-async def post_daily_calendar(channel, names: list = None):
-    """สรุปปฏิทิน 7 วันข้างหน้า (เริ่มวันนี้) พร้อมงานเลยกำหนดทั้งหมด — ส่งพ่วงกับสรุปรอบแรกของวัน"""
+CALENDAR_DAYS = 30  # ปฏิทินที่ส่งพ่วงกับสรุปรอบแรกของวัน: กี่วันข้างหน้า (นับวันนี้เป็นวันแรก)
+
+def build_range_agenda_embeds(start, days: int, items: list, title: str) -> list:
+    """รายการงานช่วง start..start+days-1 ครบทุกงาน: งานเลยกำหนดทั้งหมดก่อน แล้วเรียงตามวัน
+    แบ่งเป็นหลาย embed เมื่อยาวเกินขีดจำกัดของ Discord"""
     now = datetime.now(TZ)
-    start = now.date()
-    file, items = await build_week_message(start, None, names)
-    embed = build_agenda_embed("week", start.year, start.month, start, items, title_override="📅 ปฏิทิน 7 วันข้างหน้า", overdue_all=True)
-    await channel.send(embed=embed, file=file, view=StatusView())
+    today = now.date()
+    end = start + timedelta(days=days - 1)
+    rng = [i for i in items if start <= i["due"].date() <= end and i["due"] >= now]
+    late = [i for i in items if i["due"] < now]
+    first = discord.Embed(title=f"{title} ({len(rng)} งาน)", color=C_INFO, timestamp=now)
+    if not rng and not late:
+        first.description = "ไม่มีงานที่ครบกำหนดในช่วงนี้ 🎉"
+        return [first]
+    first.description = " • ".join(x for x in (f"⚠️ เลยกำหนด **{len(late)}**" if late else "",
+                                                f"⏳ วันนี้ **{sum(1 for i in rng if i['due'].date() == today)}**"
+                                                if any(i["due"].date() == today for i in rng) else "") if x) or None
+
+    def who(it):
+        return f"{AVATARS.get(it['member'], '⚪')} {it['member'] or 'ยังไม่ระบุ'}"
+    def name(it):
+        return it["name"] if len(it["name"]) <= 90 else it["name"][:89] + "…"
+    blocks = []
+    if late:
+        blocks.append(("⚠️ เลยกำหนดแล้ว", [task_line("⚠️", name(i), when_label(i["due"]), who(i)) for i in late]))
+    by_day = {}
+    for it in rng:
+        by_day.setdefault(it["due"].date(), []).append(it)
+    for day in sorted(by_day):
+        label = f"{_day_label(day, today)}" + ("" if day.year == today.year else f" {day.year + 543}")
+        blocks.append((label, [task_line("⏳", name(i), format_due_time(i["due"]), who(i)) for i in by_day[day]]))
+    embeds = [first]
+    for fname, lines in blocks:
+        for n, chunk in enumerate(_chunk_lines(lines)):
+            fn = fname if n == 0 else f"{fname} (ต่อ)"
+            cur = embeds[-1]
+            if len(cur.fields) >= 25 or len(cur) + len(fn) + len(chunk) > SUMMARY_EMBED_BUDGET:
+                cur = discord.Embed(title=f"{title} (ต่อ)", color=C_INFO, timestamp=now)
+                embeds.append(cur)
+            cur.add_field(name=fn, value=chunk, inline=False)
+    return embeds
+
+async def post_daily_calendar(channel, names: list = None):
+    """สรุปปฏิทิน CALENDAR_DAYS วันข้างหน้า (เริ่มวันนี้) พร้อมงานเลยกำหนดทั้งหมด — ส่งพ่วงกับสรุปรอบแรกของวัน"""
+    start = datetime.now(TZ).date()
+    file, items = await build_range_message(start, CALENDAR_DAYS, None, names)
+    embeds = build_range_agenda_embeds(start, CALENDAR_DAYS, items, f"📅 ปฏิทิน {CALENDAR_DAYS} วันข้างหน้า")
+    await channel.send(embed=embeds[0], file=file, **({"view": StatusView()} if len(embeds) == 1 else {}))
+    if len(embeds) > 1:
+        await send_summary(channel.send, embeds[1:])
 
 async def post_weekly_digest(channel, names: list = None):
     now = datetime.now(TZ)
