@@ -139,7 +139,8 @@ async def move_card(card_id, list_id):
     invalidate_cache()
     return result
 
-async def get_active_cards(names: list = None):
+async def get_active_entries(names: list = None):
+    """งานที่ยังไม่เสร็จ แยกตามเจ้าของลิสต์ — คืน {member: [{name, due, doing, cross}]}"""
     lists = await get_lists()
     done_ids = {v for k, v in lists.items() if "เสร็จ" in k}
     cards = await get_all_cards()
@@ -152,23 +153,17 @@ async def get_active_cards(names: list = None):
         member = next((m for m in MEMBERS if m in list_name), None)
         if not member or (names is not None and member not in names):
             continue
-        if member not in result:
-            result[member] = []
-        due_str = ""
+        due = None
         if card.get("due"):
             try:
-                due_dt = datetime.fromisoformat(card["due"].replace("Z", "+00:00"))
-                due_local = due_dt.astimezone(TZ)
-                due_str = f" *(ครบ {due_local.strftime('%-d/%-m %H:%M')} น.)*"
+                due = datetime.fromisoformat(card["due"].replace("Z", "+00:00")).astimezone(TZ)
             except Exception:
                 pass
-        status = "🔄 กำลังทำ" if "กำลังทำ" in list_name else "📋 รอดำเนินการ"
-        raw = parse_assignees(card.get("desc"))
-        who = [display_assignee(x) for x in raw]
-        who_str = f" 👥 {', '.join(who)}" if len(who) > 1 else ""
-        if GROUP_RE.search(card.get("desc") or ""):
-            who_str += " 🔗 งานข้ามทีม"
-        result[member].append(f"{status} {card['name']}{due_str}{who_str}")
+        result.setdefault(member, []).append({
+            "name": card["name"], "due": due,
+            "doing": "กำลังทำ" in list_name,
+            "cross": bool(GROUP_RE.search(card.get("desc") or "")),
+        })
     return result
 
 async def fetch_member_cards(member: str):
@@ -248,27 +243,59 @@ def build_desc(note: str, interaction: discord.Interaction = None, assignees: li
 def notify_channel_ids() -> set:
     return {cid for _gid, cid, _names in notify_targets()}
 
-async def announce_done(name: str, owner, desc: str, card_id: str, user, skip_channel_id: int = None):
-    """ประกาศลงห้องกลางของแต่ละเซิร์ฟเวอร์ (เฉพาะเซิร์ฟเวอร์ที่เห็นทีมของงานนี้) ว่ามีงานเสร็จ"""
+def _group_left(snapshot: list, id_to_name: dict, done_ids: set, finished: set, desc: str):
+    """ชื่อลิสต์ของทีมที่ยังไม่เสร็จในงานข้ามทีมเดียวกัน (None = ไม่ใช่งานข้ามทีม)"""
+    gm = GROUP_RE.search(desc or "")
+    if not gm:
+        return None
+    marker = f"กลุ่มงาน: {gm.group(1)}"
+    return [id_to_name.get(c["idList"], "?") for c in snapshot
+            if c["id"] not in finished and c["idList"] not in done_ids and marker in (c.get("desc") or "")]
+
+async def notify_requesters(items: list, completer):
+    """DM คนสั่งงาน — รวมงานของคนเดียวกันเป็นข้อความเดียว (งานข้ามทีมแจ้งเมื่อครบทุกทีม)"""
+    by_uid = {}
+    for it in items:
+        m = REQUESTER_RE.search(it["desc"])
+        if not m or int(m.group(1)) == completer.id or it["left"]:
+            continue
+        by_uid.setdefault(int(m.group(1)), []).append(it)
+    for uid, its in by_uid.items():
+        try:
+            user = client.get_user(uid) or await client.fetch_user(uid)
+            if len(its) == 1:
+                title = "✅ งานที่คุณสั่งเสร็จครบทุกทีมแล้ว" if its[0]["left"] == [] else "✅ งานที่คุณสั่งเสร็จเรียบร้อยแล้ว"
+                desc = its[0]["name"]
+            else:
+                title = f"✅ งานที่คุณสั่งเสร็จเรียบร้อยแล้ว {len(its)} งาน"
+                desc = "\n".join(f"• {it['name']}" for it in its)[:3900]
+            await user.send(embed=discord.Embed(title=title, description=desc,
+                                                color=0x2ECC71, timestamp=datetime.now(TZ)))
+        except Exception as e:
+            print(f"notify_requesters error ({uid}): {e}")
+
+async def announce_done(items: list, user, skip_channel_id: int = None):
+    """ประกาศลงห้องกลางของแต่ละเซิร์ฟเวอร์ (เฉพาะงานที่เซิร์ฟเวอร์นั้นเห็นทีม) — หลายงานรวมเป็นข้อความเดียว"""
     try:
-        note = ""
-        gm = GROUP_RE.search(desc or "")
-        if gm:  # งานข้ามทีม: บอกว่าเหลือทีมไหนบ้าง
-            lists = await get_lists()
-            done_ids = {v for k, v in lists.items() if "เสร็จ" in k}
-            id_to_name = {v: k for k, v in lists.items()}
-            marker = f"กลุ่มงาน: {gm.group(1)}"
-            left = [id_to_name.get(c["idList"], "?") for c in await get_all_cards()
-                    if c["id"] != card_id and c["idList"] not in done_ids and marker in (c.get("desc") or "")]
-            note = (f"\n🔗 งานข้ามทีม — เหลือ {', '.join(left)}" if left else "\n🔗 งานข้ามทีม — ครบทุกทีมแล้ว 🎉")
-        where = f" ({AVATARS.get(owner, '')} {owner})" if owner else ""
-        embed = discord.Embed(
-            description=f"✅ **{user.display_name}** ทำ **{name}** เสร็จแล้ว{where}{note}",
-            color=0x2ECC71, timestamp=datetime.now(TZ)
-        )
         for _gid, cid, names in notify_targets():
-            if cid == skip_channel_id or (owner is not None and owner not in names):
+            if cid == skip_channel_id:
                 continue
+            visible = [it for it in items if it["owner"] is None or it["owner"] in names]
+            if not visible:
+                continue
+            def line(it):
+                where = f" ({AVATARS.get(it['owner'], '')} {it['owner']})" if it["owner"] else ""
+                note = ""
+                if it["left"] is not None:
+                    note = f" — 🔗 เหลือ {', '.join(it['left'])}" if it["left"] else " — 🔗 ครบทุกทีมแล้ว 🎉"
+                return f"{it['name']}{where}{note}"
+            if len(visible) == 1:
+                text = f"✅ **{user.display_name}** ทำ **{line(visible[0])}** เสร็จแล้ว"
+            else:
+                body = "\n".join(f"• {line(it)}" for it in visible[:25])
+                more = f"\n…และอีก {len(visible) - 25} งาน" if len(visible) > 25 else ""
+                text = f"✅ **{user.display_name}** ทำงานเสร็จ **{len(visible)} งาน**\n{body}{more}"
+            embed = discord.Embed(description=text[:4000], color=0x2ECC71, timestamp=datetime.now(TZ))
             try:
                 channel = client.get_channel(cid) or await client.fetch_channel(cid)
                 await channel.send(embed=embed)
@@ -277,51 +304,42 @@ async def announce_done(name: str, owner, desc: str, card_id: str, user, skip_ch
     except Exception as e:
         print(f"announce_done error: {e}")
 
-async def complete_card(card_id: str, done_list_id: str, user, card_name: str = None, skip_channel_id: int = None):
-    """ย้ายการ์ดไป 'เสร็จแล้ว' → แจ้งคนสั่ง → ประกาศลงห้องกลาง"""
+async def complete_cards(card_ids: list, done_list_id: str, user, skip_channel_id: int = None):
+    """ย้ายการ์ดหลายใบไป 'เสร็จแล้ว' (อ่าน Trello ครั้งเดียว) → DM คนสั่ง → ประกาศห้องกลางเป็นข้อความเดียว
+    คืน (moved, failed) เป็นรายการ card dict; การ์ดที่เสร็จอยู่แล้วจะข้ามไปเงียบๆ"""
     lists = await get_lists()
     id_to_name = {v: k for k, v in lists.items()}
-    card = next((c for c in await get_all_cards() if c["id"] == card_id), None)
-    owner = _member_of_list(id_to_name.get(card["idList"], "")) if card else None
-    desc = (card.get("desc") if card else "") or ""
-    name = card_name or (card["name"] if card else card_id)
-    await move_card(card_id, done_list_id)
-    await notify_requester_done(card_id, name, completer_id=user.id)
-    await announce_done(name, owner, desc, card_id, user, skip_channel_id)
+    done_ids = {v for k, v in lists.items() if "เสร็จ" in k}
+    snapshot = await get_all_cards()
+    wanted_ids = set(card_ids)
+    loop = asyncio.get_running_loop()
+    moved, failed = [], []
+    for c in snapshot:
+        if c["id"] not in wanted_ids or c["idList"] in done_ids:
+            continue
+        try:
+            await loop.run_in_executor(None, partial(_move_card_sync, c["id"], done_list_id))
+            moved.append(c)
+        except Exception as e:
+            print(f"complete_cards move error ({c['id']}): {e}")
+            failed.append(c)
+    invalidate_cache()
+    if moved:
+        finished = {c["id"] for c in moved}
+        items = [{
+            "id": c["id"], "name": c["name"], "desc": c.get("desc") or "",
+            "owner": _member_of_list(id_to_name.get(c["idList"], "")),
+            "left": _group_left(snapshot, id_to_name, done_ids, finished, c.get("desc")),
+        } for c in moved]
+        await notify_requesters(items, user)
+        await announce_done(items, user, skip_channel_id)
+    return moved, failed
 
-async def notify_requester_done(card_id: str, card_name: str = None, completer_id: int = None):
-    try:
-        loop = asyncio.get_running_loop()
-        r = await loop.run_in_executor(None, partial(
-            _request_with_retry, "GET", f"{TRELLO_BASE}/cards/{card_id}",
-            params={"key": TRELLO_API_KEY, "token": TRELLO_TOKEN, "fields": "desc,name"}
-        ))
-        data = r.json()
-        m = REQUESTER_RE.search(data.get("desc") or "")
-        if not m:
-            return
-        uid = int(m.group(1))
-        if completer_id is not None and uid == completer_id:
-            return  # คนสั่งกดเสร็จเอง ไม่ต้อง DM ตัวเอง
-        group_title = None
-        gm = GROUP_RE.search(data.get("desc") or "")
-        if gm:  # งานข้ามทีม: แจ้งเมื่อการ์ดของทุกทีมเสร็จครบ
-            lists = await get_lists()
-            done_ids = {v for k, v in lists.items() if "เสร็จ" in k}
-            marker = f"กลุ่มงาน: {gm.group(1)}"
-            if any(c["id"] != card_id and c["idList"] not in done_ids and marker in (c.get("desc") or "")
-                   for c in await get_all_cards()):
-                return
-            group_title = "✅ งานที่คุณสั่งเสร็จครบทุกทีมแล้ว"
-        user = client.get_user(uid) or await client.fetch_user(uid)
-        embed = discord.Embed(
-            title=group_title or "✅ งานที่คุณสั่งเสร็จเรียบร้อยแล้ว",
-            description=card_name or data.get("name", ""),
-            color=0x2ECC71, timestamp=datetime.now(TZ)
-        )
-        await user.send(embed=embed)
-    except Exception as e:
-        print(f"notify_requester_done error: {e}")
+async def complete_card(card_id: str, done_list_id: str, user, card_name: str = None, skip_channel_id: int = None):
+    """ย้ายการ์ดใบเดียวไป 'เสร็จแล้ว' (ปุ่ม/คำสั่งที่ทำทีละงาน)"""
+    moved, failed = await complete_cards([card_id], done_list_id, user, skip_channel_id)
+    if failed and not moved:
+        raise RuntimeError("ย้ายการ์ดใน Trello ไม่สำเร็จ")
 
 async def find_duplicate_active_card(card_name: str):
     lists = await get_lists()
@@ -343,6 +361,61 @@ def check_rate_limit(user_id: int) -> bool:
 
 def record_card_creation(user_id: int):
     _card_create_log.setdefault(user_id, []).append(time.time())
+
+SOON_HOURS = 48          # งานที่ครบภายในกี่ชั่วโมงถือว่า "ใกล้ครบ"
+SUMMARY_MAX_PER_PERSON = 4
+
+def _due_phrase(due: datetime, now: datetime) -> str:
+    if due < now:
+        mins = int((now - due).total_seconds() // 60)
+        return f"เลย {mins // 1440} วัน" if mins >= 1440 else f"เลย {max(mins // 60, 1)} ชม."
+    all_day = (due.hour, due.minute) == (23, 59)
+    clock = "" if all_day else f" {due.strftime('%H:%M')}"
+    if due.date() == now.date():
+        return f"วันนี้{clock}"
+    if due.date() == (now + timedelta(days=1)).date():
+        return f"พรุ่งนี้{clock}"
+    return f"{due.day}/{due.month}{clock}"
+
+def build_summary_embed(title: str, color: int, now: datetime, active: dict) -> discord.Embed:
+    """สรุปแบบย่อ: ต่อคนโชว์จำนวน + เฉพาะงานเลยกำหนด/ใกล้ครบ (ไม่เกิน SUMMARY_MAX_PER_PERSON) ที่เหลือชี้ไป /mywork"""
+    embed = discord.Embed(title=title, color=color, timestamp=now)
+    if not active:
+        embed.description = "ไม่มีงานค้างเลย ดีเยี่ยม 🎉"
+        return embed
+    soon_limit = now + timedelta(hours=SOON_HOURS)
+    total = overdue_all = soon_all = 0
+    blocks = []
+    for member in [m for m in PEOPLE if m in active] + [m for m in active if m not in PEOPLE]:
+        entries = active[member]
+        overdue = [e for e in entries if e["due"] and e["due"] < now]
+        soon = [e for e in entries if e["due"] and now <= e["due"] <= soon_limit]
+        total += len(entries); overdue_all += len(overdue); soon_all += len(soon)
+        shown = sorted(overdue + soon, key=lambda e: e["due"])[:SUMMARY_MAX_PER_PERSON]
+        lines, seen = [], {}
+        for e in shown:
+            icon = "⚠️" if e["due"] < now else ("🔄" if e["doing"] else "⏰")
+            name = e["name"] if len(e["name"]) <= 60 else e["name"][:59] + "…"
+            line = f"{icon} {name}{' 🔗' if e['cross'] else ''} *({_due_phrase(e['due'], now)})*"
+            if line in seen:
+                seen[line] += 1
+            else:
+                seen[line] = 1
+                lines.append(line)
+        lines = [f"{l} ×{seen[l]}" if seen[l] > 1 else l for l in lines]
+        rest = len(entries) - len(shown)
+        if rest:
+            lines.append(f"+ อีก {rest} งาน → `/mywork ชื่อ:{member}`")
+        tag = ""
+        if overdue or soon:
+            tag = " (" + " · ".join(x for x in (f"⚠️ เลย {len(overdue)}" if overdue else "",
+                                                 f"⏰ ใกล้ครบ {len(soon)}" if soon else "") if x) + ")"
+        blocks.append((f"{AVATARS.get(member, '')} {member} — {len(entries)} งาน{tag}", lines))
+    embed.description = (f"ทั้งหมด **{total}** งาน • ⚠️ เลยกำหนด **{overdue_all}** • "
+                         f"⏰ ครบภายใน {SOON_HOURS} ชม. **{soon_all}**")
+    for name, lines in blocks:
+        add_lines_fields(embed, name, lines)
+    return embed
 
 def add_lines_fields(embed: discord.Embed, name: str, lines: list):
     """ใส่รายการเป็น field โดยแบ่งเป็นหลาย field เมื่อยาวเกิน 1024 ตัวอักษร (ขีดจำกัดของ Discord)
@@ -369,16 +442,8 @@ def add_lines_fields(embed: discord.Embed, name: str, lines: list):
 async def status_command(interaction: discord.Interaction):
     await interaction.response.defer()
     try:
-        active = await get_active_cards(scope_names(interaction.guild_id))
-        embed = discord.Embed(title="📋 งานที่ยังไม่เสร็จ",
-                              color=0x7F77DD,
-                              timestamp=datetime.now(TZ))
-        if not active:
-            embed.description = "ยอดเยี่ยม ไม่มีงานค้างอยู่เลย 🎉"
-        else:
-            for member, cards in active.items():
-                add_lines_fields(embed, f"{AVATARS.get(member,'')} {member} ({len(cards)} งาน)",
-                                 [f"• {c}" for c in cards] or ["ไม่มีงาน"])
+        active = await get_active_entries(scope_names(interaction.guild_id))
+        embed = build_summary_embed("📋 งานที่ยังไม่เสร็จ", 0x7F77DD, datetime.now(TZ), active)
         await interaction.followup.send(embed=embed)
     except Exception as e:
         await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}")
@@ -479,18 +544,8 @@ async def deadline_alert():
 
 async def post_daily_summary(cid: int, names: list, now: datetime, title_prefix: str = ""):
     channel = client.get_channel(cid) or await client.fetch_channel(cid)
-    active = await get_active_cards(names)
-    embed = discord.Embed(
-        title=f"{title_prefix}⏰ สรุปงานประจำวัน — {now.strftime('%-H:%M น.')}",
-        color=0xBA7517,
-        timestamp=now
-    )
-    if not active:
-        embed.description = "ไม่มีงานค้างเลย ดีเยี่ยม 🎉"
-    else:
-        for member, cards in active.items():
-            add_lines_fields(embed, f"{AVATARS.get(member,'')} {member} ({len(cards)} งาน)",
-                             [f"• {c}" for c in cards])
+    active = await get_active_entries(names)
+    embed = build_summary_embed(f"{title_prefix}⏰ สรุปงานประจำวัน — {now.strftime('%-H:%M น.')}", 0xBA7517, now, active)
     await channel.send(embed=embed)
 
 # ── background: daily notify (ใช้ last_sent กันยิงซ้ำ) ───────────
@@ -1120,44 +1175,138 @@ def _quickdone_pairs(message) -> list:
                 return [(o.label, o.value) for o in comp.options]
     return []
 
+QUICKDONE_MAX = 25  # Discord: ตัวเลือกใน dropdown เดียวได้ไม่เกิน 25
+
+def _done_options(cards: list) -> list:
+    return [discord.SelectOption(label=c["name"][:90], value=c["id"])
+            for c in sort_by_due(cards)[:QUICKDONE_MAX]]
+
+def _done_summary(names: list, failed: list) -> str:
+    text = ""
+    if names:
+        text = f"✅ ทำเสร็จ {len(names)} งาน 🎉\n" + "\n".join(f"• {n}" for n in names[:25])
+    if failed:
+        text += f"\n❌ ย้ายไม่สำเร็จ {len(failed)} งาน: " + ", ".join(c["name"] for c in failed[:5])
+    return text or "ℹ️ งานที่เลือกเสร็จไปแล้ว"
+
 class QuickDoneSelect(discord.ui.Select):
+    """เมนูกดงานเสร็จบนข้อความสาธารณะ (/overdue) — เลือกได้หลายงานพร้อมกัน"""
     def __init__(self, cards: list):
-        options = [
-            discord.SelectOption(label=c["name"][:90], value=c["id"])
-            for c in sort_by_due(cards)[:25]
-        ]
-        super().__init__(placeholder="เลือกงานที่ทำเสร็จแล้ว...", options=options, custom_id=QUICKDONE_ID)
+        options = _done_options(cards)
+        super().__init__(placeholder="เลือกงานที่ทำเสร็จแล้ว (เลือกได้หลายงาน)...", options=options,
+                         min_values=1, max_values=len(options), custom_id=QUICKDONE_ID)
 
     async def callback(self, interaction: discord.Interaction):
-        card_id = self.values[0]
-        private = bool(interaction.message and interaction.message.flags.ephemeral)
+        card_ids = list(interaction.data.get("values") or [])
         await interaction.response.defer()
         try:
-            card_name = next((c["name"] for c in await get_all_cards() if c["id"] == card_id), card_id)
             lists = await get_lists()
             done_list = next((v for k, v in lists.items() if "เสร็จ" in k), None)
-            await complete_card(card_id, done_list, interaction.user, card_name)
-            if private:  # /mywork ส่วนตัว: แทนที่ด้วยข้อความยืนยัน
-                await interaction.edit_original_response(
-                    content=f"✅ **{card_name}** → เสร็จสมบูรณ์แล้ว 🎉", view=None
-                )
-                return
-            # ข้อความสาธารณะ (สรุปประจำวัน/overdue): เอางานที่เสร็จออกจากเมนู คนอื่นยังเลือกต่อได้
-            remaining = [{"id": v, "name": l} for l, v in _quickdone_pairs(interaction.message) if v != card_id]
+            moved, failed = await complete_cards(card_ids, done_list, interaction.user,
+                                                 skip_channel_id=interaction.channel_id)
+            gone = set(card_ids) - {c["id"] for c in failed}
+            remaining = [{"id": v, "name": l} for l, v in _quickdone_pairs(interaction.message) if v not in gone]
             await interaction.edit_original_response(
                 view=QuickDoneView(remaining, persistent=True) if remaining else None
             )
-            if interaction.channel_id not in notify_channel_ids():  # ห้องกลางจะได้ประกาศจาก announce_done อยู่แล้ว
-                await interaction.followup.send(f"✅ **{interaction.user.display_name}** ทำ **{card_name}** เสร็จแล้ว 🎉")
+            # ห้องกลางประกาศจาก announce_done แล้ว (ยกเว้นห้องนี้เอง) — ห้องนี้ตอบสั้นๆ ตรงนี้แทน
+            await interaction.followup.send(_done_summary([c["name"] for c in moved], failed))
         except Exception as e:
             await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
 
 class QuickDoneView(discord.ui.View):
     def __init__(self, cards: list, persistent: bool = False):
-        # ข้อความสาธารณะต้องกดได้ตลอด (persistent) ส่วน /mywork ส่วนตัวหมดอายุใน 2 นาที
+        # ข้อความสาธารณะต้องกดได้ตลอด (persistent)
         super().__init__(timeout=None if persistent else 600)
         if cards:
             self.add_item(QuickDoneSelect(cards))
+
+class MyWorkDoneSelect(discord.ui.Select):
+    def __init__(self, owner, page_cards: list):
+        options = _done_options(page_cards)
+        super().__init__(placeholder="เลือกงานที่ทำเสร็จแล้ว (เลือกได้หลายงาน)...", options=options,
+                         min_values=1, max_values=len(options))
+        self.owner = owner
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.owner.on_done(interaction, list(interaction.data.get("values") or []))
+
+class MyWorkView(discord.ui.View):
+    """/mywork ส่วนตัว: แสดงทีละหน้า (25 งาน) เลือกกดเสร็จได้หลายงาน และเปิดหน้าอื่นได้"""
+    def __init__(self, member: str, cards: list):
+        super().__init__(timeout=600)
+        self.member, self.cards, self.page = member, cards, 0
+        self._rebuild()
+
+    @property
+    def pages(self) -> int:
+        return max(1, -(-len(self.cards) // QUICKDONE_MAX))
+
+    def _page_cards(self) -> list:
+        a = self.page * QUICKDONE_MAX
+        return self.cards[a:a + QUICKDONE_MAX]
+
+    def _rebuild(self):
+        self.clear_items()
+        self.page = min(self.page, self.pages - 1)
+        if not self.cards:
+            return
+        self.add_item(MyWorkDoneSelect(self, self._page_cards()))
+        if self.pages > 1:
+            prev_btn = discord.ui.Button(label="◀ ก่อนหน้า", row=1, disabled=self.page == 0)
+            next_btn = discord.ui.Button(label="ถัดไป ▶", row=1, disabled=self.page >= self.pages - 1)
+            prev_btn.callback = lambda i: self._goto(i, self.page - 1)
+            next_btn.callback = lambda i: self._goto(i, self.page + 1)
+            self.add_item(prev_btn)
+            self.add_item(next_btn)
+
+    def view_or_none(self):
+        return self if self.cards else None
+
+    def build_embed(self) -> discord.Embed:
+        embed = discord.Embed(title=f"{AVATARS.get(self.member, '')} งานของ {self.member} ที่ยังค้างอยู่", color=0x7F77DD)
+        if not self.cards:
+            embed.description = "ไม่มีงานค้างเลย ดีเยี่ยม 🎉"
+            return embed
+        now = datetime.now(TZ)
+        lines = []
+        for c in self._page_cards():
+            due = ""
+            if c.get("due"):
+                try:
+                    dd = datetime.fromisoformat(c["due"].replace("Z", "+00:00")).astimezone(TZ)
+                    due = f" *({'เลย ' if dd < now else 'ครบ '}{dd.strftime('%-d/%-m %H:%M')} น.)*"
+                except Exception:
+                    pass
+            status = "🔄" if "กำลังทำ" in c["list_name"] else "📋"
+            name = c["name"] if len(c["name"]) <= 120 else c["name"][:119] + "…"
+            lines.append(f"{status} {name}{due}")
+        embed.description = "\n".join(f"• {l}" for l in lines)[:4000]
+        if self.pages > 1:
+            a = self.page * QUICKDONE_MAX
+            embed.set_footer(text=f"หน้า {self.page + 1}/{self.pages} • งาน {a + 1}–{a + len(lines)} จาก {len(self.cards)} (เรียงตามกำหนดส่ง)")
+        return embed
+
+    async def _goto(self, interaction: discord.Interaction, page: int):
+        self.page = page
+        self._rebuild()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def on_done(self, interaction: discord.Interaction, card_ids: list):
+        await interaction.response.defer()
+        try:
+            lists = await get_lists()
+            done_list = next((v for k, v in lists.items() if "เสร็จ" in k), None)
+            moved, failed = await complete_cards(card_ids, done_list, interaction.user)
+            gone = set(card_ids) - {c["id"] for c in failed}
+            self.cards = [c for c in self.cards if c["id"] not in gone]
+            self._rebuild()
+            await interaction.edit_original_response(
+                content=_done_summary([c["name"] for c in moved], failed),
+                embed=self.build_embed(), view=self.view_or_none()
+            )
+        except Exception as e:
+            await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
 
 MEMBER_CHOICES = [app_commands.Choice(name=n, value=n) for n in PEOPLE]
 
@@ -1176,31 +1325,9 @@ async def mywork_command(interaction: discord.Interaction, ชื่อ: app_com
             )
             return
     try:
-        cards = await fetch_member_cards(member)
-        embed = discord.Embed(
-            title=f"{AVATARS.get(member,'')} งานของ {member} ที่ยังค้างอยู่",
-            color=0x7F77DD
-        )
-        if not cards:
-            embed.description = "ไม่มีงานค้างเลย ดีเยี่ยม 🎉"
-            await interaction.followup.send(embed=embed, ephemeral=True)
-            return
-        lines = []
-        for c in cards:
-            due = ""
-            if c.get("due"):
-                try:
-                    dd = datetime.fromisoformat(c["due"].replace("Z", "+00:00")).astimezone(TZ)
-                    due = f" *(ครบ {dd.strftime('%-d/%-m %H:%M')} น.)*"
-                except Exception:
-                    pass
-            status = "🔄" if "กำลังทำ" in c["list_name"] else "📋"
-            lines.append(f"{status} {c['name']}{due}")
-        embed.description = "\n".join(f"• {l}" for l in lines)
-        if len(cards) > 25:
-            embed.set_footer(text=f"เมนูเลือกกดเสร็จด้านล่างแสดงได้ 25 จาก {len(cards)} งาน เรียงตามความเร่งด่วน")
-        view = QuickDoneView(cards)
-        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        cards = sort_by_due(await fetch_member_cards(member))
+        view = MyWorkView(member, cards)
+        await interaction.followup.send(embed=view.build_embed(), view=view.view_or_none(), ephemeral=True)
     except Exception as e:
         await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
 
