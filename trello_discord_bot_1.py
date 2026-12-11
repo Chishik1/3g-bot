@@ -1934,6 +1934,26 @@ async def require_team_member(interaction: discord.Interaction) -> bool:
         return False
     return True
 
+async def send_personal_calendar(user, member: str, now: datetime):
+    """DM ปฏิทิน CALENDAR_DAYS วันข้างหน้าเฉพาะงานของคนนั้น (ลิสต์ตัวเอง + ลิสต์กลางทีม + งานที่ระบุชื่อ)"""
+    try:
+        shared = {n for n, p in PEOPLE.items() if p["id"] is None and p["team"] == PEOPLE[member]["team"]}
+        mine = [i for i in await get_calendar_items(None, None)
+                if i["member"] == member or i["member"] in shared or member in expand_assignees(i.get("assignees"))]
+        if not mine:
+            return
+        start = now.date()
+        loop = asyncio.get_running_loop()
+        png = await loop.run_in_executor(None, partial(render_range_png, start, CALENDAR_DAYS, mine, member, None))
+        file = discord.File(io.BytesIO(png), filename=f"calendar-{CALENDAR_DAYS}d-{start.isoformat()}.png")
+        embeds = build_range_agenda_embeds(start, CALENDAR_DAYS, mine, f"📅 ปฏิทินของคุณ {CALENDAR_DAYS} วันข้างหน้า")
+        await user.send(embed=embeds[0], file=file)
+        for e in embeds[1:]:
+            await user.send(embed=e)
+        print(f"✓ ส่งปฏิทินส่วนตัวให้ {member} แล้ว ({len(mine)} งาน)")
+    except Exception as e:
+        print(f"personal calendar error ({member}): {e}")
+
 async def send_personal_summaries(now: datetime, h: int, mn: int, test: bool = False):
     """DM สรุปงานของแต่ละคน (เฉพาะงานของคนนั้น) พร้อมกับรอบสรุปในช่อง"""
     morning = (h, mn) == MORNING_DM_TIME
@@ -1976,6 +1996,8 @@ async def send_personal_summaries(now: datetime, h: int, mn: int, test: bool = F
             user = client.get_user(uid) or await client.fetch_user(uid)
             await user.send(embed=embed)
             print(f"✓ ส่ง DM สรุปให้ {member} แล้ว ({h}:{mn:02d})")
+            if (h, mn) == NOTIFY_TIMES[0]:  # รอบแรกของวัน: พ่วงปฏิทินส่วนตัวด้วย เหมือนห้องกลาง
+                await send_personal_calendar(user, member, now)
         except Exception as e:
             print(f"personal summary error ({member}): {e}")
 
