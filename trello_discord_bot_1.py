@@ -2155,6 +2155,9 @@ async def apply_due_change(ctx: dict, local_dt: datetime) -> int:
 
 def due_done_text(ctx: dict, d, m, y, time_str: str, ok: int) -> str:
     n = len(ctx.get("targets") or [])
+    if ctx.get("bulk"):
+        return (f"✅ แก้กำหนดส่ง **{ctx['bulk']} งาน** ({ok}/{n} ใบ) → "
+                f"{d}/{m}/{y+543} {time_str} น. แล้ว!")
     if n > 1:
         return (f"✅ แก้กำหนดส่ง **{strip_date_prefix(ctx['card_name'])}** ทั้งกลุ่ม ({ok}/{n} ใบ) → "
                 f"{d}/{m}/{y+543} {time_str} น. แล้ว!")
@@ -2429,11 +2432,63 @@ class EditCardSelect(discord.ui.Select):
             content=f"**{card['name']}**\nต้องการแก้ไขส่วนใด?", view=view
         )
 
+class BulkDueSelect(discord.ui.Select):
+    def __init__(self, cards: list):
+        shown = sort_by_due(cards)[:25]
+        options = [discord.SelectOption(label=c["name"][:80], value=c["id"],
+                                        description=c.get("list_name", "")[:50]) for c in shown]
+        super().__init__(placeholder="ติ๊กเลือกงานที่จะเปลี่ยนกำหนดส่ง (หลายงานได้)...",
+                         options=options, min_values=1, max_values=len(options))
+        self.cards = {c["id"]: c for c in shown}
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        targets, seen, picked = [], set(), 0
+        for cid in self.values:
+            card = self.cards[cid]
+            picked += 1
+            for c in (await group_sibling_cards(card)) or [card]:  # งานข้ามทีม → รวมทุกใบในกลุ่ม
+                if c["id"] not in seen:
+                    seen.add(c["id"])
+                    targets.append({"id": c["id"], "name": c["name"]})
+        # งานที่อยู่กลุ่มเดียวกันนับเป็นงานเดียว
+        groups = {GROUP_RE.search(self.cards[cid].get("desc") or "").group(1)
+                  for cid in self.values if GROUP_RE.search(self.cards[cid].get("desc") or "")}
+        singles = sum(1 for cid in self.values if not GROUP_RE.search(self.cards[cid].get("desc") or ""))
+        n_tasks = len(groups) + singles
+        ctx = {"card_id": targets[0]["id"], "card_name": f"{n_tasks} งานที่เลือก",
+               "targets": targets, "bulk": n_tasks}
+        extra = f" (งานข้ามทีมรวมทุกใบ = {len(targets)} ใบ)" if len(targets) > n_tasks else ""
+        names = "\n".join(f"• {strip_date_prefix(self.cards[c]['name'])[:60]}" for c in self.values[:10])
+        more = f"\n…และอีก {len(self.values) - 10} งาน" if len(self.values) > 10 else ""
+        await interaction.edit_original_response(
+            content=f"**เปลี่ยนกำหนดส่ง {n_tasks} งาน**{extra}\n{names}{more}\nเลือกกำหนดส่งใหม่:",
+            view=EditDateSelectView(ctx=ctx))
+
+class BulkDueView(discord.ui.View):
+    def __init__(self, cards: list):
+        super().__init__(timeout=600)
+        self.add_item(BulkDueSelect(cards))
+        add_cancel_button(self)
+
+    async def on_timeout(self):
+        pass
+
 class EditCardSelectView(discord.ui.View):
     def __init__(self, cards: list):
         super().__init__(timeout=600)
+        self.cards = cards
         self.add_item(EditCardSelect(cards))
+        if len(cards) > 1:
+            bulk = discord.ui.Button(label="☑️ เลือกหลายงาน เปลี่ยนกำหนดส่ง", style=discord.ButtonStyle.primary, row=1)
+            bulk.callback = self._bulk
+            self.add_item(bulk)
         add_cancel_button(self)
+
+    async def _bulk(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(
+            content="**☑️ เปลี่ยนกำหนดส่งหลายงาน** — ติ๊กเลือกงาน (งานข้ามทีมจะแก้ครบทุกใบในกลุ่มให้เอง)",
+            view=BulkDueView(self.cards))
 
     async def on_timeout(self):
         pass
