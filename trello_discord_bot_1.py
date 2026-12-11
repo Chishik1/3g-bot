@@ -3214,6 +3214,34 @@ REVIEW_QUORUM = 2  # ต้องมีคนตรวจ (ไม่นับ NO
 # message_id -> {"posted_at", "poster_id", "channel_id", "last_notified", "votes": {name: "approve"/"reject"}}
 pending_reviews: dict = {}
 
+def review_status_text(info: dict, final: bool = False) -> str:
+    """ข้อความสถานะใต้รูป: นับเฉพาะผู้ตรวจจริง (ไม่นับคนโพสต์และ NOVA) เพราะตัวเลขอีโมจิใต้รูปรวม NOVA กับคนโพสต์ด้วย"""
+    poster_name = DISCORD_ID_TO_MEMBER.get(info["poster_id"])
+    ok = [n for n, v in info["votes"].items() if v == "approve"]
+    bad = [n for n, v in info["votes"].items() if v == "reject"]
+    votes = " • ".join(x for x in (("✅ " + ", ".join(ok)) if ok else "", ("❌ " + ", ".join(bad)) if bad else "") if x)
+    if final:
+        head = "✅ **ผ่านการตรวจแล้ว**" if not bad else "❌ **ต้องแก้ไข**"
+        return f"{head} • {votes}"
+    waiting = [n for n in REVIEWER_NAMES if n != poster_name and n not in info["votes"]]
+    text = f"🖼️ **ตรวจแล้ว {len(info['votes'])}/{REVIEW_QUORUM} คน**"
+    if votes:
+        text += f" • {votes}"
+    if waiting:
+        text += f"\nรอ: {', '.join(waiting)}"
+    return text + "\n-# ตัวเลขอีโมจิใต้รูปรวม NOVA และคนโพสต์ ไม่ใช่จำนวนผู้ตรวจจริง"
+
+async def update_review_status(info: dict, final: bool = False):
+    status_id = info.get("status_id")
+    if not status_id:
+        return
+    try:
+        channel = client.get_channel(info["channel_id"]) or await client.fetch_channel(info["channel_id"])
+        await channel.get_partial_message(status_id).edit(
+            content=review_status_text(info, final), allowed_mentions=discord.AllowedMentions.none())
+    except Exception as e:
+        print(f"update review status error: {e}")
+
 async def notify_reviewers(message: discord.Message, target_names: list = None):
     if target_names is None:
         target_names = [n for n in REVIEWER_NAMES if MEMBER_DISCORD_IDS.get(n) != message.author.id]
@@ -3258,6 +3286,12 @@ async def on_message(message: discord.Message):
         "last_notified": None,
         "votes": {},
     }
+    try:  # ข้อความสถานะใต้รูป อัปเดตทุกครั้งที่มีผู้ตรวจกด
+        status = await message.reply(review_status_text(pending_reviews[message.id]), mention_author=False,
+                                     allowed_mentions=discord.AllowedMentions.none())
+        pending_reviews[message.id]["status_id"] = status.id
+    except Exception as e:
+        print(f"review status post error: {e}")
     await notify_reviewers(message)
 
 @client.event
@@ -3296,9 +3330,11 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     info["votes"][reviewer_name] = "approve" if str(payload.emoji) == REVIEW_APPROVE_EMOJI else "reject"
 
     if len(info["votes"]) < REVIEW_QUORUM:
+        await update_review_status(info)
         return  # ยังไม่ครบจำนวนคนตรวจขั้นต่ำ รอคนต่อไป
 
     info = pending_reviews.pop(payload.message_id)
+    await update_review_status(info, final=True)
     overall_approved = all(v == "approve" for v in info["votes"].values())
     voters_desc = "\n".join(
         f"{AVATARS.get(n,'')} {n}: {'ผ่าน ✅' if v == 'approve' else 'ต้องแก้ไข ❌'}"
@@ -3315,6 +3351,46 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
         await poster.send(embed=embed)
     except Exception as e:
         print(f"notify poster review outcome error: {e}")
+
+async def restore_pending_reviews(hours: int = 24):
+    """ตอนบอทเริ่มทำงาน: สร้างคิวตรวจรูปที่ยังไม่ครบ (ผู้ตรวจจริงน้อยกว่า REVIEW_QUORUM) ขึ้นใหม่จากรูปและอีโมจิในห้อง
+    เพราะคิวอยู่ในหน่วยความจำ จึงหายทุกครั้งที่ deploy/รีสตาร์ต"""
+    await client.wait_until_ready()
+    try:
+        channel = client.get_channel(REVIEW_CHANNEL_ID) or await client.fetch_channel(REVIEW_CHANNEL_ID)
+        since = datetime.now(TZ) - timedelta(hours=hours)
+        restored = 0
+        async for msg in channel.history(limit=50, after=since):
+            if msg.author.bot or not any((a.content_type or "").startswith("image/") for a in msg.attachments):
+                continue
+            if msg.id in pending_reviews:
+                continue
+            poster_name = DISCORD_ID_TO_MEMBER.get(msg.author.id)
+            votes = {}
+            for reaction in msg.reactions:
+                emoji = str(reaction.emoji)
+                if emoji not in (REVIEW_APPROVE_EMOJI, REVIEW_REJECT_EMOJI):
+                    continue
+                async for user in reaction.users():
+                    name = DISCORD_ID_TO_MEMBER.get(user.id)
+                    if user.bot or name not in REVIEWER_NAMES or name == poster_name:
+                        continue
+                    votes[name] = "approve" if emoji == REVIEW_APPROVE_EMOJI else "reject"
+            if len(votes) >= REVIEW_QUORUM:
+                continue  # ตรวจครบแล้ว
+            info = {"posted_at": msg.created_at.astimezone(TZ), "poster_id": msg.author.id,
+                    "channel_id": msg.channel.id, "last_notified": None, "votes": votes}
+            pending_reviews[msg.id] = info
+            try:
+                status = await msg.reply(review_status_text(info), mention_author=False,
+                                         allowed_mentions=discord.AllowedMentions.none())
+                info["status_id"] = status.id
+            except Exception as e:
+                print(f"restore status post error: {e}")
+            restored += 1
+        print(f"🔁 กู้คิวตรวจรูปที่ค้างอยู่: {restored} รูป")
+    except Exception as e:
+        print(f"restore pending reviews error: {e}")
 
 @client.event
 async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
@@ -3612,6 +3688,7 @@ async def on_ready():
     print("⏰ สรุปงานทุกวัน (เว้นวันอาทิตย์) เวลา 10:15, 12:30, 18:00 น.")
     client.loop.create_task(daily_notify())
     client.loop.create_task(deadline_alert())
+    client.loop.create_task(restore_pending_reviews())
     client.loop.create_task(review_escalation())
     # สรุปปฏิทินวันจันทร์ 09:00 ยกเลิก: ปฏิทินพ่วงกับสรุปรอบแรกทุกวันแล้ว (weekly_calendar_digest ยังอยู่ในโค้ดแต่ไม่ถูกเรียก)
     client.loop.create_task(stale_report_loop())
