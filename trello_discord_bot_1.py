@@ -2120,6 +2120,46 @@ class EditNoteModal(discord.ui.Modal, title="📝 แก้หมายเหต
         invalidate_cache()
         await interaction.response.edit_message(content="✅ แก้หมายเหตุแล้ว!", view=None)
 
+async def group_sibling_cards(card: dict) -> list:
+    """การ์ดทุกใบของงานข้ามทีมเดียวกัน (รวมใบนี้) ที่ยังไม่เสร็จ — ไม่ใช่งานข้ามทีม = []"""
+    gm = GROUP_RE.search(card.get("desc") or "")
+    if not gm:
+        return []
+    marker = f"กลุ่มงาน: {gm.group(1)}"
+    lists = await get_lists()
+    done_ids = {v for k, v in lists.items() if "เสร็จ" in k}
+    id_to_name = {v: k for k, v in lists.items()}
+    return [{**c, "list_name": id_to_name.get(c["idList"], "")} for c in await get_all_cards()
+            if c["idList"] not in done_ids and marker in (c.get("desc") or "")]
+
+async def apply_due_change(ctx: dict, local_dt: datetime) -> int:
+    """ตั้งกำหนดส่งใหม่ให้การ์ดใน ctx['targets'] (ไม่มี = เฉพาะใบเดียว) คืนจำนวนใบที่สำเร็จ"""
+    targets = ctx.get("targets") or [{"id": ctx["card_id"], "name": ctx["card_name"]}]
+    due_iso = local_dt.astimezone(pytz.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    loop = asyncio.get_running_loop()
+    ok = 0
+    for t in targets:
+        try:
+            await loop.run_in_executor(None, partial(
+                _request_with_retry, "PUT", f"{TRELLO_BASE}/cards/{t['id']}",
+                **{"params": {"key": TRELLO_API_KEY, "token": TRELLO_TOKEN},
+                   "json": _due_update_payload(due_iso, local_dt, t["name"])}
+            ))
+            ok += 1
+        except Exception as e:
+            print(f"apply_due_change error ({t['id']}): {e}")
+    invalidate_cache()
+    if ok == 0:
+        raise RuntimeError("แก้ใน Trello ไม่สำเร็จ")
+    return ok
+
+def due_done_text(ctx: dict, d, m, y, time_str: str, ok: int) -> str:
+    n = len(ctx.get("targets") or [])
+    if n > 1:
+        return (f"✅ แก้กำหนดส่ง **{strip_date_prefix(ctx['card_name'])}** ทั้งกลุ่ม ({ok}/{n} ใบ) → "
+                f"{d}/{m}/{y+543} {time_str} น. แล้ว!")
+    return f"✅ แก้กำหนดส่ง **{ctx['card_name']}** → {d}/{m}/{y+543} {time_str} น. แล้ว!"
+
 class EditCustomDateModal(discord.ui.Modal, title="📅 กรอกวันที่ใหม่"):
     วันที่ = discord.ui.TextInput(
         label="วันที่ใหม่", placeholder="เช่น 15/6 หรือ 15/6/2569",
@@ -2168,17 +2208,9 @@ class EditCustomTimeModal(discord.ui.Modal, title="⏰ กรอกเวลา�
             d, m, y = self.ctx["date"]
             h, mn = map(int, time_str.split(":"))
             local_dt = TZ.localize(datetime(y, m, d, h, mn))
-            due_iso = local_dt.astimezone(pytz.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, partial(
-                _request_with_retry, "PUT", f"{TRELLO_BASE}/cards/{self.ctx['card_id']}",
-                **{"params": {"key": TRELLO_API_KEY, "token": TRELLO_TOKEN},
-                   "json": _due_update_payload(due_iso, local_dt, self.ctx["card_name"])}
-            ))
-            invalidate_cache()
+            ok = await apply_due_change(self.ctx, local_dt)
             await interaction.response.edit_message(
-                content=f"✅ แก้กำหนดส่ง **{self.ctx['card_name']}** → {d}/{m}/{y+543} {time_str} น. แล้ว!",
-                view=None
+                content=due_done_text(self.ctx, d, m, y, time_str, ok), view=None
             )
         except Exception as e:
             await interaction.response.edit_message(content=f"❌ เกิดข้อผิดพลาด: {e}", view=None)
@@ -2215,18 +2247,10 @@ class EditTimeSelectView(discord.ui.View):
             d, m, y = self.ctx["date"]
             h, mn = map(int, time_str.split(":"))
             local_dt = TZ.localize(datetime(y, m, d, h, mn))
-            due_iso = local_dt.astimezone(pytz.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, partial(
-                _request_with_retry, "PUT", f"{TRELLO_BASE}/cards/{self.ctx['card_id']}",
-                **{"params": {"key": TRELLO_API_KEY, "token": TRELLO_TOKEN},
-                   "json": _due_update_payload(due_iso, local_dt, self.ctx["card_name"])}
-            ))
-            invalidate_cache()
+            ok = await apply_due_change(self.ctx, local_dt)
             await interaction.followup.edit_message(
                 interaction.message.id,
-                content=f"✅ แก้กำหนดส่ง **{self.ctx['card_name']}** → {d}/{m}/{y+543} {time_str} น. แล้ว!",
-                view=None
+                content=due_done_text(self.ctx, d, m, y, time_str, ok), view=None
             )
         except Exception as e:
             await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}")
@@ -2308,6 +2332,33 @@ class ReassignMemberView(discord.ui.View):
     async def on_timeout(self):
         pass
 
+class EditDueScopeView(discord.ui.View):
+    def __init__(self, ctx: dict, card: dict, siblings: list):
+        super().__init__(timeout=600)
+        self.ctx, self.card, self.siblings = ctx, card, siblings
+        all_btn = discord.ui.Button(label=f"👥 ทั้งกลุ่ม ({len(siblings)} ใบ)", style=discord.ButtonStyle.primary)
+        all_btn.callback = self._all
+        self.add_item(all_btn)
+        one_btn = discord.ui.Button(label="เฉพาะใบนี้", style=discord.ButtonStyle.secondary)
+        one_btn.callback = self._one
+        self.add_item(one_btn)
+        add_cancel_button(self)
+
+    async def on_timeout(self):
+        pass
+
+    async def _go(self, interaction: discord.Interaction, targets, label: str):
+        self.ctx["targets"] = targets
+        await interaction.response.edit_message(
+            content=f"**{self.card['name']}**\nเลือกกำหนดส่งใหม่ ({label}):", view=EditDateSelectView(ctx=self.ctx))
+
+    async def _all(self, interaction: discord.Interaction):
+        await self._go(interaction, [{"id": c["id"], "name": c["name"]} for c in self.siblings],
+                       f"ทั้งกลุ่ม {len(self.siblings)} ใบ")
+
+    async def _one(self, interaction: discord.Interaction):
+        await self._go(interaction, None, "เฉพาะใบนี้")
+
 # ── Edit options ──────────────────────────────────────────────────
 class EditOptionsView(discord.ui.View):
     def __init__(self, card: dict):
@@ -2326,6 +2377,15 @@ class EditOptionsView(discord.ui.View):
     @discord.ui.button(label="📅 แก้กำหนดส่ง", style=discord.ButtonStyle.secondary)
     async def btn_due(self, interaction: discord.Interaction, button: discord.ui.Button):
         ctx = {"card_id": self.card["id"], "card_name": self.card["name"]}
+        siblings = await group_sibling_cards(self.card)
+        if len(siblings) > 1:  # งานข้ามทีม → ถามว่าแก้ทั้งกลุ่มหรือใบเดียว
+            view = EditDueScopeView(ctx=ctx, card=self.card, siblings=siblings)
+            owners = "\n".join(f"• {c['list_name']}" for c in siblings)
+            await interaction.response.edit_message(
+                content=(f"**{self.card['name']}**\n🔗 งานนี้เป็นงานข้ามทีม มี {len(siblings)} ใบ:\n{owners}\n"
+                         "ต้องการเปลี่ยนกำหนดส่งของใคร?"),
+                view=view)
+            return
         view = EditDateSelectView(ctx=ctx)
         await interaction.response.edit_message(
             content=f"**{self.card['name']}**\nเลือกกำหนดส่งใหม่:", view=view
