@@ -3352,7 +3352,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     except Exception as e:
         print(f"notify poster review outcome error: {e}")
 
-async def restore_pending_reviews(hours: int = 24):
+async def restore_pending_reviews(hours: int = 6):
     """ตอนบอทเริ่มทำงาน: สร้างคิวตรวจรูปที่ยังไม่ครบ (ผู้ตรวจจริงน้อยกว่า REVIEW_QUORUM) ขึ้นใหม่จากรูปและอีโมจิในห้อง
     เพราะคิวอยู่ในหน่วยความจำ จึงหายทุกครั้งที่ deploy/รีสตาร์ต"""
     await client.wait_until_ready()
