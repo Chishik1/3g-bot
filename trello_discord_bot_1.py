@@ -3352,15 +3352,15 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     except Exception as e:
         print(f"notify poster review outcome error: {e}")
 
-async def restore_pending_reviews(hours: int = 6):
-    """ตอนบอทเริ่มทำงาน: สร้างคิวตรวจรูปที่ยังไม่ครบ (ผู้ตรวจจริงน้อยกว่า REVIEW_QUORUM) ขึ้นใหม่จากรูปและอีโมจิในห้อง
+async def restore_pending_reviews(hours: int = 24 * 14):
+    """ตอนบอทเริ่มทำงาน: สร้างคิวตรวจรูปที่ยังไม่ครบ (ผู้ตรวจจริงน้อยกว่า REVIEW_QUORUM) ขึ้นใหม่จากรูปและอีโมจิในห้อง (ย้อนหลัง 14 วัน)
     เพราะคิวอยู่ในหน่วยความจำ จึงหายทุกครั้งที่ deploy/รีสตาร์ต"""
     await client.wait_until_ready()
     try:
         channel = client.get_channel(REVIEW_CHANNEL_ID) or await client.fetch_channel(REVIEW_CHANNEL_ID)
         since = datetime.now(TZ) - timedelta(hours=hours)
         restored = 0
-        async for msg in channel.history(limit=50, after=since):
+        async for msg in channel.history(limit=300, after=since):  # รูปที่ยังตรวจไม่ครบต้องเตือนต่อไปเรื่อยๆ ไม่หมดอายุ
             if msg.author.bot or not any((a.content_type or "").startswith("image/") for a in msg.attachments):
                 continue
             if msg.id in pending_reviews:
