@@ -3388,7 +3388,7 @@ async def restore_pending_reviews(hours: int = 24 * 14):
             except Exception as e:
                 print(f"restore status post error: {e}")
             restored += 1
-        print(f"🔁 กู้คิวตรวจรูปที่ค้างอยู่: {restored} รูป")
+        print(f"🔁 กู้คิวตรวจรูปที่ค้างอยู่: {restored} รูป", flush=True)
     except Exception as e:
         print(f"restore pending reviews error: {e}")
 
@@ -3396,11 +3396,34 @@ async def restore_pending_reviews(hours: int = 24 * 14):
 async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
     pending_reviews.pop(payload.message_id, None)
 
+async def notify_reviewer_batch(name: str, messages: list):
+    """เตือนผู้ตรวจหนึ่งคน: ถ้ามีรูปค้างหลายรูป รวมเป็น DM เดียว (ไม่ท่วม DM) ถ้ารูปเดียวใช้รูปแบบเดิมที่มีภาพ"""
+    if len(messages) == 1:
+        await notify_reviewers(messages[0], target_names=[name])
+        return
+    uid = MEMBER_DISCORD_IDS.get(name)
+    if not uid:
+        return
+    try:
+        messages = sorted(messages, key=lambda m: m.created_at)
+        lines = [f"🖼️ [{m.author.display_name}](<{m.jump_url}>) • โพสต์ <t:{int(m.created_at.timestamp())}:R>" for m in messages[:15]]
+        if len(messages) > 15:
+            lines.append(f"…และอีก {len(messages) - 15} รูป")
+        embed = discord.Embed(title=f"🖼️ มีรูปรอตรวจสอบ {len(messages)} รูป", description="\n".join(lines),
+                              color=C_WARN, timestamp=datetime.now(TZ))
+        embed.set_footer(text=f"กด ✅ ผ่าน หรือ ❌ ต้องแก้ไข ที่ข้อความรูปในช่อง (ต้องมีคนตรวจครบ {REVIEW_QUORUM} คน) • NOVA จะเตือนต่อทุก 5 นาทีจนกว่าจะตรวจ")
+        user = client.get_user(uid) or await client.fetch_user(uid)
+        await user.send(embed=embed)
+    except Exception as e:
+        print(f"notify_reviewer_batch error ({name}): {e}")
+
 async def review_escalation():
+    """เตือนผู้ตรวจที่ยังไม่ตรวจ ทุก REVIEW_ESCALATE_SECONDS ไม่หยุดจนกว่าจะมีผู้ตรวจครบ (รวมรูปค้างหลายรูปเป็น DM เดียวต่อคน)"""
     await client.wait_until_ready()
     while not client.is_closed():
         try:
             now = datetime.now(TZ)
+            due = {}
             for msg_id, info in list(pending_reviews.items()):
                 last = info["last_notified"] or info["posted_at"]
                 if (now - last).total_seconds() < REVIEW_ESCALATE_SECONDS:
@@ -3414,13 +3437,14 @@ async def review_escalation():
                     pending_reviews.pop(msg_id, None)
                     continue
                 poster_name = DISCORD_ID_TO_MEMBER.get(info["poster_id"])
-                remaining = [
-                    n for n in REVIEWER_NAMES
-                    if n != poster_name and n not in info["votes"]
-                ]
+                remaining = [n for n in REVIEWER_NAMES if n != poster_name and n not in info["votes"]]
                 if not remaining:
                     continue
-                await notify_reviewers(message, target_names=remaining)
+                for n in remaining:
+                    due.setdefault(n, []).append(message)
+                info["last_notified"] = now
+            for name, messages in due.items():
+                await notify_reviewer_batch(name, messages)
         except Exception as e:
             print(f"review escalation error: {e}")
         await asyncio.sleep(60)
