@@ -3360,7 +3360,7 @@ async def restore_pending_reviews(hours: int = 24 * 14):
         channel = client.get_channel(REVIEW_CHANNEL_ID) or await client.fetch_channel(REVIEW_CHANNEL_ID)
         since = datetime.now(TZ) - timedelta(hours=hours)
         restored = 0
-        async for msg in channel.history(limit=300, after=since):  # รูปที่ยังตรวจไม่ครบต้องเตือนต่อไปเรื่อยๆ ไม่หมดอายุ
+        async for msg in channel.history(limit=300, after=since, oldest_first=False):  # ใหม่ก่อน รูปที่ยังตรวจไม่ครบเตือนต่อไปเรื่อยๆ ไม่หมดอายุ
             if msg.author.bot or not any((a.content_type or "").startswith("image/") for a in msg.attachments):
                 continue
             if msg.id in pending_reviews:
@@ -3371,6 +3371,8 @@ async def restore_pending_reviews(hours: int = 24 * 14):
             humans = sum(r.count - (1 if r.me else 0) for r in vote_reactions)  # ไม่นับ NOVA
             if humans >= REVIEW_QUORUM + 1:
                 continue  # หักคนโพสต์ 1 คนแล้วยังเหลือผู้ตรวจครบ — ข้ามโดยไม่ต้องเรียกดูรายชื่อ (เรียกดูรายชื่อช้ามากเพราะโดนจำกัดอัตรา)
+            if humans >= REVIEW_QUORUM and (datetime.now(TZ) - msg.created_at).total_seconds() > 48 * 3600:
+                continue  # รูปเก่าเกิน 2 วันที่มีคนกดครบจำนวน ถือว่าตรวจแล้ว (ถ้ากรณีคนโพสต์กดเองจะพลาดได้ แต่ไม่คุ้มกับการเรียกดูรายชื่อทีละรูป)
             for reaction in (vote_reactions if humans else []):
                 emoji = str(reaction.emoji)
                 if emoji not in (REVIEW_APPROVE_EMOJI, REVIEW_REJECT_EMOJI):
