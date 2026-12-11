@@ -3367,7 +3367,11 @@ async def restore_pending_reviews(hours: int = 24 * 14):
                 continue
             poster_name = DISCORD_ID_TO_MEMBER.get(msg.author.id)
             votes = {}
-            for reaction in msg.reactions:
+            vote_reactions = [r for r in msg.reactions if str(r.emoji) in (REVIEW_APPROVE_EMOJI, REVIEW_REJECT_EMOJI)]
+            humans = sum(r.count - (1 if r.me else 0) for r in vote_reactions)  # ไม่นับ NOVA
+            if humans >= REVIEW_QUORUM + 1:
+                continue  # หักคนโพสต์ 1 คนแล้วยังเหลือผู้ตรวจครบ — ข้ามโดยไม่ต้องเรียกดูรายชื่อ (เรียกดูรายชื่อช้ามากเพราะโดนจำกัดอัตรา)
+            for reaction in (vote_reactions if humans else []):
                 emoji = str(reaction.emoji)
                 if emoji not in (REVIEW_APPROVE_EMOJI, REVIEW_REJECT_EMOJI):
                     continue
