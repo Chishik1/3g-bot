@@ -3326,7 +3326,7 @@ REVIEW_REJECT_EMOJI = "❌"
 REVIEW_ESCALATE_SECONDS = 300  # 5 นาที
 REVIEW_QUORUM = 2  # ต้องมีคนตรวจ (ไม่นับ NOVA และไม่นับคนโพสต์เอง) อย่างน้อยกี่คนถึงจะปิดรีวิว
 
-# message_id -> {"posted_at", "poster_id", "channel_id", "last_notified", "votes": {name: "approve"/"reject"}}
+# message_id -> {"posted_at", "poster_id", "channel_id", "message", "status_id", "votes": {name: "approve"/"reject"}}
 pending_reviews: dict = {}
 
 def review_status_text(info: dict, final: bool = False) -> str:
@@ -3357,29 +3357,110 @@ async def update_review_status(info: dict, final: bool = False):
     except Exception as e:
         print(f"update review status error: {e}")
 
-async def notify_reviewers(message: discord.Message, target_names: list = None):
-    if target_names is None:
-        target_names = [n for n in REVIEWER_NAMES if MEMBER_DISCORD_IDS.get(n) != message.author.id]
-    for name in target_names:
+# ── DM ผู้ตรวจ: แต่ละคนมี DM เตือนที่ยังอยู่แค่ข้อความเดียว รวมทุกรูปที่ตัวเองยังไม่ตรวจ ──
+review_dm: dict = {}         # ชื่อผู้ตรวจ -> {"msg": DM ล่าสุด หรือ None, "at": เวลาที่ส่งล่าสุด}
+_review_dm_locks: dict = {}  # กันรูปใหม่กับรอบเตือนส่งชนกันจนเหลือ DM ค้าง 2 ข้อความ
+rejected_reviews: dict = {}  # รูปที่สรุปว่าต้องแก้ไขแล้ว: ให้คนที่กด ❌ พลาดเปลี่ยนเป็น ✅ ได้ และลบสถานะตามเมื่อรูปถูกลบ
+
+def reviews_waiting_for(name: str) -> list:
+    """รูปในคิวที่คนนี้ยังต้องตรวจ เรียงเก่าก่อน"""
+    return sorted((i for i in pending_reviews.values()
+                   if i["poster_id"] != MEMBER_DISCORD_IDS.get(name) and name not in i["votes"]),
+                  key=lambda i: i["posted_at"])
+
+def build_review_dm(infos: list, new: discord.Message = None) -> discord.Embed:
+    n = len(infos)
+    if new is not None:
+        title = "🖼️ มีรูปใหม่รอตรวจสอบ" + (f" (รวมค้าง {n} รูป)" if n > 1 else "")
+    else:
+        title = f"🔔 ยังมีรูปรอตรวจสอบ {n} รูป"
+    lines = [f"🖼️ [{i['message'].author.display_name}]({i['message'].jump_url}) • โพสต์ <t:{int(i['posted_at'].timestamp())}:R>"
+             for i in infos[:15]]
+    if n > 15:
+        lines.append(f"…และอีก {n - 15} รูป")
+    embed = discord.Embed(title=title, description="\n".join(lines), color=C_WARN, timestamp=datetime.now(TZ))
+    shown = new or infos[0]["message"]
+    if shown.attachments:
+        embed.set_image(url=shown.attachments[0].url)
+    embed.set_footer(text=f"กด ✅ หรือ ❌ ที่รูปในช่อง • ผ่านเมื่อ ✅ ครบ {REVIEW_QUORUM} คน / ❌ คนเดียวสรุปว่าต้องแก้ไขทันที • เตือนทุก 5 นาทีจนกว่าจะตรวจ")
+    return embed
+
+async def _delete_review_dm(name: str):
+    live = review_dm.get(name)
+    if not live or not live["msg"]:
+        return
+    old, live["msg"] = live["msg"], None
+    try:
+        await old.delete()
+    except discord.NotFound:
+        pass
+    except Exception as e:
+        print(f"delete review dm error ({name}): {e}")
+
+async def send_review_dm(name: str, new: discord.Message = None):
+    """ส่ง DM รวมทุกรูปที่ยังรอคนนี้ แล้วลบ DM เตือนอันก่อน (ไม่มีรูปรอแล้ว = ลบ DM ที่ค้างอยู่)"""
+    async with _review_dm_locks.setdefault(name, asyncio.Lock()):
+        infos = reviews_waiting_for(name)
+        if not infos:
+            await _delete_review_dm(name)
+            return
         uid = MEMBER_DISCORD_IDS.get(name)
         if not uid:
-            continue
+            return
         try:
             user = client.get_user(uid) or await client.fetch_user(uid)
-            embed = discord.Embed(
-                title="🖼️ มีรูปใหม่รอตรวจสอบ",
-                description=f"โพสต์โดย {message.author.mention} ในช่อง {message.channel.mention}",
-                color=C_WARN, timestamp=datetime.now(TZ)
-            )
-            if message.attachments:
-                embed.set_image(url=message.attachments[0].url)
-            embed.add_field(name="ลิงก์ข้อความ", value=message.jump_url, inline=False)
-            embed.set_footer(text=f"กด ✅ ผ่าน หรือ ❌ ต้องแก้ไข ที่ข้อความในช่องได้เลย (ต้องมีคนตรวจครบ {REVIEW_QUORUM} คนถึงจะสรุปผล)")
-            await user.send(embed=embed)
+            sent = await user.send(embed=build_review_dm(infos, new))
         except Exception as e:
-            print(f"notify_reviewers error ({name}): {e}")
-    if message.id in pending_reviews:
-        pending_reviews[message.id]["last_notified"] = datetime.now(TZ)
+            print(f"send_review_dm error ({name}): {e}")
+            review_dm.setdefault(name, {"msg": None})["at"] = datetime.now(TZ)  # ลองใหม่รอบหน้า
+            return
+        await _delete_review_dm(name)
+        review_dm[name] = {"msg": sent, "at": datetime.now(TZ)}
+
+async def delete_review_status(info: dict):
+    if not info.get("status_id"):
+        return
+    try:
+        channel = client.get_channel(info["channel_id"]) or await client.fetch_channel(info["channel_id"])
+        await channel.get_partial_message(info["status_id"]).delete()
+    except discord.NotFound:
+        pass
+    except Exception as e:
+        print(f"delete review status error: {e}")
+
+async def drop_review(msg_id: int):
+    """รูปถูกลบออกจากห้อง → เลิกตามตรวจ และลบข้อความสถานะใต้รูป"""
+    info = pending_reviews.pop(msg_id, None) or rejected_reviews.pop(msg_id, None)
+    if info:
+        info["deleted"] = True
+        await delete_review_status(info)
+
+def review_decided(votes: dict) -> bool:
+    """❌ คนเดียวก็ตัดสินแล้วว่าต้องแก้ไข ส่วนผ่านต้อง ✅ ครบจำนวน"""
+    return "reject" in votes.values() or len(votes) >= REVIEW_QUORUM
+
+async def finalize_review(msg_id: int, info: dict):
+    """สรุปผล: ปิดคิว อัปเดตสถานะใต้รูป และ DM บอกคนโพสต์"""
+    pending_reviews.pop(msg_id, None)
+    approved = "reject" not in info["votes"].values()
+    if not approved:
+        rejected_reviews[msg_id] = info
+    await update_review_status(info, final=True)
+    voters_desc = "\n".join(
+        f"{AVATARS.get(n,'')} {n}: {'ผ่าน ✅' if v == 'approve' else 'ต้องแก้ไข ❌'}"
+        for n, v in info["votes"].items()
+    )
+    try:
+        poster = client.get_user(info["poster_id"]) or await client.fetch_user(info["poster_id"])
+        embed = discord.Embed(
+            title=f"ผลตรวจสอบรูปของคุณ: {'ผ่าน ✅' if approved else 'ต้องแก้ไข ❌'}",
+            description=f"{voters_desc}\n[ดูรูปในช่อง]({info['message'].jump_url})",
+            color=C_OK if approved else C_ALERT,
+            timestamp=datetime.now(TZ)
+        )
+        await poster.send(embed=embed)
+    except Exception as e:
+        print(f"notify poster review outcome error: {e}")
 
 @client.event
 async def on_message(message: discord.Message):
@@ -3389,25 +3470,33 @@ async def on_message(message: discord.Message):
         return
     if not any((a.content_type or "").startswith("image/") for a in message.attachments):
         return
+    info = pending_reviews[message.id] = {
+        "posted_at": datetime.now(TZ),
+        "poster_id": message.author.id,
+        "channel_id": message.channel.id,
+        "message": message,
+        "votes": {},
+    }
     try:
         await message.add_reaction(REVIEW_APPROVE_EMOJI)
         await message.add_reaction(REVIEW_REJECT_EMOJI)
     except Exception as e:
         print(f"review react error: {e}")
-    pending_reviews[message.id] = {
-        "posted_at": datetime.now(TZ),
-        "poster_id": message.author.id,
-        "channel_id": message.channel.id,
-        "last_notified": None,
-        "votes": {},
-    }
     try:  # ข้อความสถานะใต้รูป อัปเดตทุกครั้งที่มีผู้ตรวจกด
-        status = await message.reply(review_status_text(pending_reviews[message.id]), mention_author=False,
+        status = await message.reply(review_status_text(info), mention_author=False,
                                      allowed_mentions=discord.AllowedMentions.none())
-        pending_reviews[message.id]["status_id"] = status.id
+        info["status_id"] = status.id
+        if info.get("deleted"):  # รูปถูกลบระหว่างที่กำลังส่งสถานะ
+            await delete_review_status(info)
+        elif info["votes"]:      # มีคนกดไปแล้วระหว่างที่กำลังส่งสถานะ
+            await update_review_status(info, final=message.id not in pending_reviews)
     except Exception as e:
         print(f"review status post error: {e}")
-    await notify_reviewers(message)
+    for name in REVIEWER_NAMES:
+        if message.id not in pending_reviews:
+            break
+        if any(i["message"].id == message.id for i in reviews_waiting_for(name)):
+            await send_review_dm(name, new=message)
 
 @client.event
 async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
@@ -3438,137 +3527,166 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     except Exception as e:
         print(f"remove opposite reaction error: {e}")
 
+    approve = str(payload.emoji) == REVIEW_APPROVE_EMOJI
+    rejected = rejected_reviews.get(payload.message_id)
+    if approve and rejected and rejected["votes"].get(reviewer_name) == "reject":
+        pending_reviews[payload.message_id] = rejected_reviews.pop(payload.message_id)  # กด ❌ พลาด → เปิดคิวใหม่
+
     if payload.message_id not in pending_reviews:
         return  # ตรวจครบไปแล้วก่อนหน้านี้ แค่ลบปฏิกิริยาฝั่งตรงข้ามให้ก็พอ
 
     info = pending_reviews[payload.message_id]
-    info["votes"][reviewer_name] = "approve" if str(payload.emoji) == REVIEW_APPROVE_EMOJI else "reject"
-
-    if len(info["votes"]) < REVIEW_QUORUM:
-        await update_review_status(info)
-        return  # ยังไม่ครบจำนวนคนตรวจขั้นต่ำ รอคนต่อไป
-
-    info = pending_reviews.pop(payload.message_id)
-    await update_review_status(info, final=True)
-    overall_approved = all(v == "approve" for v in info["votes"].values())
-    voters_desc = "\n".join(
-        f"{AVATARS.get(n,'')} {n}: {'ผ่าน ✅' if v == 'approve' else 'ต้องแก้ไข ❌'}"
-        for n, v in info["votes"].items()
-    )
-    try:
-        poster = client.get_user(info["poster_id"]) or await client.fetch_user(info["poster_id"])
-        embed = discord.Embed(
-            title=f"ผลตรวจสอบรูปของคุณ: {'ผ่าน ✅' if overall_approved else 'ต้องแก้ไข ❌'}",
-            description=voters_desc,
-            color=C_OK if overall_approved else C_ALERT,
-            timestamp=datetime.now(TZ)
-        )
-        await poster.send(embed=embed)
-    except Exception as e:
-        print(f"notify poster review outcome error: {e}")
+    info["votes"][reviewer_name] = "approve" if approve else "reject"
+    if review_decided(info["votes"]):
+        await finalize_review(payload.message_id, info)
+    else:
+        await update_review_status(info)  # ยังไม่ครบจำนวนคนตรวจขั้นต่ำ รอคนต่อไป
 
 async def restore_pending_reviews(hours: int = 24 * 14):
-    """ตอนบอทเริ่มทำงาน: สร้างคิวตรวจรูปที่ยังไม่ครบ (ผู้ตรวจจริงน้อยกว่า REVIEW_QUORUM) ขึ้นใหม่จากรูปและอีโมจิในห้อง (ย้อนหลัง 14 วัน)
-    เพราะคิวอยู่ในหน่วยความจำ จึงหายทุกครั้งที่ deploy/รีสตาร์ต"""
+    """ตอนบอทเริ่มทำงาน: สร้างคิวตรวจรูปที่ยังไม่สรุปผลขึ้นใหม่จากรูป อีโมจิ และข้อความสถานะเดิมในห้อง (ย้อนหลัง 14 วัน)
+    เพราะคิวอยู่ในหน่วยความจำ จึงหายทุกครั้งที่ deploy/รีสตาร์ต — และเก็บกวาดสถานะที่รอตรวจแต่รูปถูกลบไปแล้ว"""
     await client.wait_until_ready()
     try:
         channel = client.get_channel(REVIEW_CHANNEL_ID) or await client.fetch_channel(REVIEW_CHANNEL_ID)
         since = datetime.now(TZ) - timedelta(hours=hours)
+        history = [m async for m in channel.history(limit=1000, after=since, oldest_first=False)]  # ใหม่ก่อน
+        images, statuses = [], {}
+        for m in history:
+            if m.author.id == client.user.id and m.reference and m.content.startswith(("🖼️ **ตรวจแล้ว", "✅ **ผ่านการตรวจแล้ว", "❌ **ต้องแก้ไข")):
+                statuses.setdefault(m.reference.message_id, []).append(m)  # ใหม่สุดอยู่ตัวแรก
+            elif not m.author.bot and any((a.content_type or "").startswith("image/") for a in m.attachments):
+                images.append(m)
         restored = 0
-        async for msg in channel.history(limit=300, after=since, oldest_first=False):  # ใหม่ก่อน รูปที่ยังตรวจไม่ครบเตือนต่อไปเรื่อยๆ ไม่หมดอายุ
-            if msg.author.bot or not any((a.content_type or "").startswith("image/") for a in msg.attachments):
+        for msg in images:
+            if msg.id in pending_reviews or msg.id in rejected_reviews:
                 continue
-            if msg.id in pending_reviews:
+            mine = statuses.get(msg.id, [])
+            info = {"posted_at": msg.created_at.astimezone(TZ), "poster_id": msg.author.id, "channel_id": msg.channel.id,
+                    "message": msg, "votes": {}, "status_id": mine[0].id if mine else None}
+            if any(not s.content.startswith("🖼️") for s in mine):  # สรุปผลไปแล้ว
+                if mine[0].content.startswith("❌"):
+                    rejected_reviews[msg.id] = info  # จำไว้เพื่อลบสถานะตามเมื่อรูปถูกลบ
                 continue
             poster_name = DISCORD_ID_TO_MEMBER.get(msg.author.id)
-            votes = {}
             vote_reactions = [r for r in msg.reactions if str(r.emoji) in (REVIEW_APPROVE_EMOJI, REVIEW_REJECT_EMOJI)]
             humans = sum(r.count - (1 if r.me else 0) for r in vote_reactions)  # ไม่นับ NOVA
-            if humans >= REVIEW_QUORUM + 1:
-                continue  # หักคนโพสต์ 1 คนแล้วยังเหลือผู้ตรวจครบ — ข้ามโดยไม่ต้องเรียกดูรายชื่อ (เรียกดูรายชื่อช้ามากเพราะโดนจำกัดอัตรา)
-            if humans >= REVIEW_QUORUM and (datetime.now(TZ) - msg.created_at).total_seconds() > 48 * 3600:
-                continue  # รูปเก่าเกิน 2 วันที่มีคนกดครบจำนวน ถือว่าตรวจแล้ว (ถ้ากรณีคนโพสต์กดเองจะพลาดได้ แต่ไม่คุ้มกับการเรียกดูรายชื่อทีละรูป)
-            for reaction in (vote_reactions if humans else []):
-                emoji = str(reaction.emoji)
-                if emoji not in (REVIEW_APPROVE_EMOJI, REVIEW_REJECT_EMOJI):
+            if not mine:  # รูปที่ไม่มีข้อความสถานะ เดาจากจำนวนอีโมจิ (เรียกดูรายชื่อช้ามากเพราะโดนจำกัดอัตรา)
+                if humans >= REVIEW_QUORUM + 1:
                     continue
+                if humans >= REVIEW_QUORUM and (datetime.now(TZ) - msg.created_at).total_seconds() > 48 * 3600:
+                    continue
+            for reaction in (vote_reactions if humans else []):
                 async for user in reaction.users():
                     name = DISCORD_ID_TO_MEMBER.get(user.id)
                     if user.bot or name not in REVIEWER_NAMES or name == poster_name:
                         continue
-                    votes[name] = "approve" if emoji == REVIEW_APPROVE_EMOJI else "reject"
-            if len(votes) >= REVIEW_QUORUM:
-                continue  # ตรวจครบแล้ว
-            info = {"posted_at": msg.created_at.astimezone(TZ), "poster_id": msg.author.id,
-                    "channel_id": msg.channel.id, "last_notified": None, "votes": votes}
+                    info["votes"][name] = "approve" if str(reaction.emoji) == REVIEW_APPROVE_EMOJI else "reject"
+            if review_decided(info["votes"]):
+                if mine:  # ครบแล้วแต่ยังไม่เคยสรุป (เช่น กดระหว่างบอทปิด) → สรุปและแจ้งคนโพสต์ตอนนี้
+                    await finalize_review(msg.id, info)
+                continue
             pending_reviews[msg.id] = info
-            try:
-                status = await msg.reply(review_status_text(info), mention_author=False,
-                                         allowed_mentions=discord.AllowedMentions.none())
-                info["status_id"] = status.id
-            except Exception as e:
-                print(f"restore status post error: {e}")
+            if mine:
+                await update_review_status(info)
+            else:
+                try:
+                    status = await msg.reply(review_status_text(info), mention_author=False,
+                                             allowed_mentions=discord.AllowedMentions.none())
+                    info["status_id"] = status.id
+                except Exception as e:
+                    print(f"restore status post error: {e}")
             restored += 1
         print(f"🔁 กู้คิวตรวจรูปที่ค้างอยู่: {restored} รูป", flush=True)
+
+        cleaned, known = 0, {m.id for m in history}
+        for ref_id, msgs in statuses.items():
+            stale = [s for s in msgs if s.content.startswith("🖼️")]
+            if ref_id in known or not stale:
+                continue
+            try:
+                await channel.fetch_message(ref_id)
+                continue  # รูปยังอยู่ แค่เก่ากว่าช่วงที่ดึงมา
+            except discord.NotFound:
+                pass
+            except Exception as e:
+                print(f"check review image error: {e}")
+                continue
+            for s in stale:
+                try:
+                    await s.delete()
+                    cleaned += 1
+                except Exception as e:
+                    print(f"clean review status error: {e}")
+        print(f"🧹 ลบสถานะตรวจรูปที่รูปถูกลบไปแล้ว: {cleaned} ข้อความ", flush=True)
     except Exception as e:
         print(f"restore pending reviews error: {e}")
 
 @client.event
 async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
-    pending_reviews.pop(payload.message_id, None)
+    await drop_review(payload.message_id)
 
-async def notify_reviewer_batch(name: str, messages: list):
-    """เตือนผู้ตรวจหนึ่งคน: ถ้ามีรูปค้างหลายรูป รวมเป็น DM เดียว (ไม่ท่วม DM) ถ้ารูปเดียวใช้รูปแบบเดิมที่มีภาพ"""
-    if len(messages) == 1:
-        await notify_reviewers(messages[0], target_names=[name])
+@client.event
+async def on_raw_bulk_message_delete(payload: discord.RawBulkMessageDeleteEvent):
+    for msg_id in payload.message_ids:
+        await drop_review(msg_id)
+
+async def review_reminder_round():
+    """หนึ่งรอบ: ใครครบ 5 นาทีนับจาก DM ล่าสุดและยังมีรูปรออยู่ ส่ง DM รวมอันใหม่แทนอันเก่า"""
+    now = datetime.now(TZ)
+    due = []
+    for name in REVIEWER_NAMES:
+        infos = reviews_waiting_for(name)
+        live = review_dm.get(name)
+        if not infos:
+            if live and live["msg"]:
+                await send_review_dm(name)  # ตรวจครบแล้ว → ลบ DM เตือนที่ค้าง
+            continue
+        last = max(live["at"], infos[0]["posted_at"]) if live else infos[0]["posted_at"]
+        if (now - last).total_seconds() >= REVIEW_ESCALATE_SECONDS:
+            due.append(name)
+    if not due:
         return
-    uid = MEMBER_DISCORD_IDS.get(name)
-    if not uid:
-        return
-    try:
-        messages = sorted(messages, key=lambda m: m.created_at)
-        lines = [f"🖼️ [{m.author.display_name}](<{m.jump_url}>) • โพสต์ <t:{int(m.created_at.timestamp())}:R>" for m in messages[:15]]
-        if len(messages) > 15:
-            lines.append(f"…และอีก {len(messages) - 15} รูป")
-        embed = discord.Embed(title=f"🖼️ มีรูปรอตรวจสอบ {len(messages)} รูป", description="\n".join(lines),
-                              color=C_WARN, timestamp=datetime.now(TZ))
-        embed.set_footer(text=f"กด ✅ ผ่าน หรือ ❌ ต้องแก้ไข ที่ข้อความรูปในช่อง (ต้องมีคนตรวจครบ {REVIEW_QUORUM} คน) • NOVA จะเตือนต่อทุก 5 นาทีจนกว่าจะตรวจ")
-        user = client.get_user(uid) or await client.fetch_user(uid)
-        await user.send(embed=embed)
-    except Exception as e:
-        print(f"notify_reviewer_batch error ({name}): {e}")
+    for msg_id in {i["message"].id for n in due for i in reviews_waiting_for(n)}:
+        info = pending_reviews.get(msg_id)
+        if not info:
+            continue
+        try:
+            channel = client.get_channel(info["channel_id"]) or await client.fetch_channel(info["channel_id"])
+            info["message"] = await channel.fetch_message(msg_id)
+        except discord.NotFound:
+            await drop_review(msg_id)
+        except Exception as e:  # Discord ขัดข้องชั่วคราว ห้ามตัดรูปออกจากคิว
+            print(f"refresh review image error: {e}")
+    for name in due:
+        await send_review_dm(name)
+
+REVIEW_DM_TITLES = ("🖼️ มีรูปใหม่รอตรวจสอบ", "🖼️ มีรูปรอตรวจสอบ", "🔔 ยังมีรูปรอตรวจสอบ")
+
+async def restore_review_dms():
+    """ตอนบอทเริ่ม: หา DM เตือนอันล่าสุดของผู้ตรวจแต่ละคน เพื่อลบเมื่อส่งอันใหม่ (ไม่ให้ค้าง 2 ข้อความหลังรีสตาร์ต)"""
+    for name in REVIEWER_NAMES:
+        if name in review_dm or not MEMBER_DISCORD_IDS.get(name):
+            continue
+        try:
+            uid = MEMBER_DISCORD_IDS[name]
+            user = client.get_user(uid) or await client.fetch_user(uid)
+            async for m in user.history(limit=30):
+                if m.author.id == client.user.id and m.embeds and (m.embeds[0].title or "").startswith(REVIEW_DM_TITLES):
+                    review_dm.setdefault(name, {"msg": m, "at": m.created_at.astimezone(TZ)})
+                    break
+        except Exception as e:
+            print(f"restore review dm error ({name}): {e}")
 
 async def review_escalation():
-    """เตือนผู้ตรวจที่ยังไม่ตรวจ ทุก REVIEW_ESCALATE_SECONDS ไม่หยุดจนกว่าจะมีผู้ตรวจครบ (รวมรูปค้างหลายรูปเป็น DM เดียวต่อคน)"""
-    await client.wait_until_ready()
+    """กู้คิวเดิมก่อน แล้วเตือนผู้ตรวจทุก REVIEW_ESCALATE_SECONDS ไม่หยุดจนกว่าจะตรวจ"""
+    await restore_pending_reviews()
+    await restore_review_dms()
     while not client.is_closed():
         try:
-            now = datetime.now(TZ)
-            due = {}
-            for msg_id, info in list(pending_reviews.items()):
-                last = info["last_notified"] or info["posted_at"]
-                if (now - last).total_seconds() < REVIEW_ESCALATE_SECONDS:
-                    continue
-                channel = client.get_channel(info["channel_id"])
-                if not channel:
-                    channel = await client.fetch_channel(info["channel_id"])
-                try:
-                    message = await channel.fetch_message(msg_id)
-                except Exception:
-                    pending_reviews.pop(msg_id, None)
-                    continue
-                poster_name = DISCORD_ID_TO_MEMBER.get(info["poster_id"])
-                remaining = [n for n in REVIEWER_NAMES if n != poster_name and n not in info["votes"]]
-                if not remaining:
-                    continue
-                for n in remaining:
-                    due.setdefault(n, []).append(message)
-                info["last_notified"] = now
-            for name, messages in due.items():
-                await notify_reviewer_batch(name, messages)
+            await review_reminder_round()
         except Exception as e:
             print(f"review escalation error: {e}")
-        await asyncio.sleep(60)
+        await asyncio.sleep(20)
 
 # ══════════════════════════════════════════════════════════════════
 # /nova — เมนูกลาง: ถามว่าอยากทำอะไร แล้วพาไปทำต่อ
@@ -3833,7 +3951,6 @@ async def on_ready():
     print("⏰ สรุปงานทุกวัน (เว้นวันอาทิตย์) เวลา 10:15, 12:30, 18:00 น.")
     client.loop.create_task(daily_notify())
     client.loop.create_task(deadline_alert())
-    client.loop.create_task(restore_pending_reviews())
     client.loop.create_task(review_escalation())
     # สรุปปฏิทินวันจันทร์ 09:00 ยกเลิก: ปฏิทินพ่วงกับสรุปรอบแรกทุกวันแล้ว (weekly_calendar_digest ยังอยู่ในโค้ดแต่ไม่ถูกเรียก)
     client.loop.create_task(stale_report_loop())
