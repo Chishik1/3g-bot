@@ -765,10 +765,30 @@ async def deadline_alert():
             print(f"deadline alert error: {e}")
         await asyncio.sleep(300)
 
-async def post_daily_summary(cid: int, names: list, now: datetime, title_prefix: str = ""):
+def is_urgent(due, now: datetime) -> bool:
+    """งานด่วนของรอบ 12:30/18:00: เลยกำหนด หรือครบภายในวันพรุ่งนี้"""
+    return due is not None and due.date() <= (now + timedelta(days=1)).date()
+
+def build_urgent_embeds(now: datetime, active: dict) -> list:
+    """สรุปแบบสั้นของรอบหลัง: เฉพาะงานเลยกำหนด วันนี้ และพรุ่งนี้ บอกจำนวนที่เหลือไว้ท้ายคำอธิบาย"""
+    urgent = {m: [e for e in es if is_urgent(e["due"], now)] for m, es in active.items()}
+    urgent = {m: es for m, es in urgent.items() if es}
+    rest = sum(map(len, active.values())) - sum(map(len, urgent.values()))
+    title = f"⏰ งานด่วน — {now.strftime('%-H:%M น.')}"
+    if urgent or not active:
+        embeds = build_summary_embeds(title, C_WARN, now, urgent)
+    else:
+        embeds = [discord.Embed(title=title, color=C_OK, timestamp=now,
+                                description="✅ ไม่มีงานเลยกำหนด และไม่มีงานครบกำหนดวันนี้หรือพรุ่งนี้")]
+    if rest:
+        embeds[0].description += f"\nอีก {rest} งานยังไม่ด่วน — ดูครบทุกงานที่ `/status`"
+    return embeds
+
+async def post_daily_summary(cid: int, names: list, now: datetime, urgent_only: bool = False):
     channel = client.get_channel(cid) or await client.fetch_channel(cid)
     active = await get_active_entries(names)
-    embeds = build_summary_embeds(f"{title_prefix}⏰ สรุปงานประจำวัน — {now.strftime('%-H:%M น.')}", C_WARN, now, active)
+    embeds = (build_urgent_embeds(now, active) if urgent_only else
+              build_summary_embeds(f"⏰ สรุปงานประจำวัน — {now.strftime('%-H:%M น.')}", C_WARN, now, active))
     await send_summary(channel.send, embeds)
 
 # ── background: daily notify (ใช้ last_sent กันยิงซ้ำ) ───────────
@@ -793,7 +813,7 @@ async def daily_notify():
                 last_sent.add(key)
                 for _gid, cid, names in notify_targets():
                     try:
-                        await post_daily_summary(cid, names, now)
+                        await post_daily_summary(cid, names, now, urgent_only=(h, mn) != NOTIFY_TIMES[0])
                         print(f"✓ แจ้งเตือนประจำเวลา {h}:{mn:02d} สำเร็จ (channel {cid})")
                         if (h, mn) == NOTIFY_TIMES[0]:  # รอบแรกของวัน: พ่วงสรุปปฏิทิน
                             channel = client.get_channel(cid) or await client.fetch_channel(cid)
@@ -1965,8 +1985,11 @@ async def send_personal_summaries(now: datetime, h: int, mn: int, test: bool = F
                     cards += await fetch_member_cards(shared_name)
             seen_ids = set()
             cards = sort_by_due([c for c in cards if not (c["id"] in seen_ids or seen_ids.add(c["id"]))])
-            if not cards and not morning and not test:
-                continue  # รอบสายไม่รบกวนคนที่ไม่มีงานค้าง
+            total_n = len(cards)
+            if not morning and not test:  # รอบ 12:30/18:00 ส่งเฉพาะงานด่วน คนที่ไม่มีงานด่วนไม่ต้องรบกวน
+                cards = [c for c in cards if is_urgent(due_dt_of(c), now)]
+                if not cards:
+                    continue
             lines, overdue_n = [], 0
             for c in cards:
                 dd = due_dt_of(c)
@@ -1982,14 +2005,14 @@ async def send_personal_summaries(now: datetime, h: int, mn: int, test: bool = F
             if len(text) > 3900:
                 text = text[:3900].rsplit("\n", 1)[0] + "\n…"
             title = (f"☀️ สวัสดีตอนเช้า {member} มาดูงานวันนี้กัน" if morning and not test
-                     else f"⏰ สรุปงานของคุณ — {now.strftime('%-H:%M น.')}")
+                     else f"⏰ งานด่วนของคุณ — {now.strftime('%-H:%M น.')} ({len(cards)} งาน)")
             if test:
                 title = "🧪 ทดสอบระบบ — " + title
             embed = discord.Embed(
                 title=title, description=text or "ไม่มีงานค้างเลย ดีเยี่ยม 🎉",
                 color=C_WARN, timestamp=now
             )
-            foot = f"{len(cards)} งานที่ยังไม่เสร็จ"
+            foot = f"{total_n} งานที่ยังไม่เสร็จ"
             if overdue_n:
                 foot += f" • เลยกำหนด {overdue_n} งาน"
             embed.set_footer(text=foot + " • ดูเพิ่มด้วย /mywork")
@@ -2000,18 +2023,6 @@ async def send_personal_summaries(now: datetime, h: int, mn: int, test: bool = F
                 await send_personal_calendar(user, member, now)
         except Exception as e:
             print(f"personal summary error ({member}): {e}")
-
-# ══════════════════════════════════════════════════════════════════
-# /overdue — โชว์งานที่เลยกำหนดแล้วยังไม่เสร็จ
-# ══════════════════════════════════════════════════════════════════
-
-@tree.command(name="overdue", description="(ย้ายไปที่ปุ่ม ⚠️ ใต้ /status แล้ว — คำสั่งนี้จะถูกเอาออก)")
-async def overdue_command(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-    try:
-        await send_overdue_view(interaction, note="💡 คำสั่ง `/overdue` จะถูกเอาออกเร็วๆ นี้ — ใช้ `/status` แล้วกดปุ่ม ⚠️ ดูงานเลยกำหนด แทนครับ")
-    except Exception as e:
-        await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
 
 # ══════════════════════════════════════════════════════════════════
 # /search — ค้นหา card จากชื่อ/หมายเหตุ ข้ามทุก list
@@ -3262,7 +3273,7 @@ async def send_stale_reports(now: datetime, only: list = None):
                 color=C_WARN, timestamp=now
             )
             if len(stale) > len(shown):
-                embed.set_footer(text=f"แสดง {len(shown)} จาก {len(stale)} งาน — ดูทั้งหมดและกดเสร็จเพิ่มด้วย /stale")
+                embed.set_footer(text=f"แสดง {len(shown)} จาก {len(stale)} งาน — ดูทั้งหมดได้ที่ /mywork แล้วกดปุ่ม 🧹")
             user = client.get_user(uid) or await client.fetch_user(uid)
             await user.send(embed=embed, view=QuickDoneView(shown, persistent=True))
             print(f"✓ ส่งรายงานงานค้างนานให้ {member} ({len(stale)} งาน)")
@@ -3280,24 +3291,6 @@ async def stale_report_loop():
             last_sent_date = now.date()
             await send_stale_reports(now)
         await asyncio.sleep(60)
-
-@tree.command(name="stale", description="(ย้ายไปที่ปุ่ม 🧹 ใน /mywork แล้ว — คำสั่งนี้จะถูกเอาออก)")
-@app_commands.describe(ชื่อ="เลือกชื่อ (เว้นว่างไว้ = ดูของตัวเองอัตโนมัติ)")
-@app_commands.choices(ชื่อ=MEMBER_CHOICES)
-async def stale_command(interaction: discord.Interaction, ชื่อ: app_commands.Choice[str] = None):
-    await interaction.response.defer(ephemeral=True)
-    member = ชื่อ.value if ชื่อ is not None else DISCORD_ID_TO_MEMBER.get(interaction.user.id)
-    if member is None:
-        await interaction.followup.send("❌ ไม่พบข้อมูลผู้ใช้ กรุณาระบุพารามิเตอร์ 'ชื่อ' ด้วยตนเอง", ephemeral=True)
-        return
-    try:
-        view = await build_mywork_view(member, start=1)
-        kwargs = {"view": view} if view.children else {}
-        await interaction.followup.send(
-            content="💡 คำสั่ง `/stale` จะถูกเอาออกเร็วๆ นี้ — ใช้ `/mywork` แล้วกดปุ่ม 🧹 เงียบเกิน 14 วัน แทนครับ",
-            embed=view.build_embed(), ephemeral=True, **kwargs)
-    except Exception as e:
-        await interaction.followup.send(f"❌ เกิดข้อผิดพลาด: {e}", ephemeral=True)
 
 async def weekly_calendar_digest():
     await client.wait_until_ready()
